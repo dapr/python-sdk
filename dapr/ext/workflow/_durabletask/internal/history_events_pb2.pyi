@@ -54,6 +54,7 @@ class ExecutionStartedEvent(_message.Message):
     PARENTTRACECONTEXT_FIELD_NUMBER: _builtins.int
     WORKFLOWSPANID_FIELD_NUMBER: _builtins.int
     TAGS_FIELD_NUMBER: _builtins.int
+    ORDERING_FIELD_NUMBER: _builtins.int
     name: _builtins.str
     @_builtins.property
     def version(self) -> _wrappers_pb2.StringValue: ...
@@ -71,6 +72,12 @@ class ExecutionStartedEvent(_message.Message):
     def workflowSpanID(self) -> _wrappers_pb2.StringValue: ...
     @_builtins.property
     def tags(self) -> _containers.ScalarMap[_builtins.str, _builtins.str]: ...
+    @_builtins.property
+    def ordering(self) -> _orchestration_pb2.WorkflowOrdering:
+        """ordering is the CreateInstanceRequest.ordering the instance was created
+        with, carried to every ContinueAsNew generation.
+        """
+
     def __init__(
         self,
         *,
@@ -83,11 +90,15 @@ class ExecutionStartedEvent(_message.Message):
         parentTraceContext: _orchestration_pb2.TraceContext | None = ...,
         workflowSpanID: _wrappers_pb2.StringValue | None = ...,
         tags: _abc.Mapping[_builtins.str, _builtins.str] | None = ...,
+        ordering: _orchestration_pb2.WorkflowOrdering | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["input", b"input", "parentInstance", b"parentInstance", "parentTraceContext", b"parentTraceContext", "scheduledStartTimestamp", b"scheduledStartTimestamp", "version", b"version", "workflowInstance", b"workflowInstance", "workflowSpanID", b"workflowSpanID"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "input", b"input", "ordering", b"ordering", "parentInstance", b"parentInstance", "parentTraceContext", b"parentTraceContext", "scheduledStartTimestamp", b"scheduledStartTimestamp", "version", b"version", "workflowInstance", b"workflowInstance", "workflowSpanID", b"workflowSpanID"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["input", b"input", "name", b"name", "parentInstance", b"parentInstance", "parentTraceContext", b"parentTraceContext", "scheduledStartTimestamp", b"scheduledStartTimestamp", "tags", b"tags", "version", b"version", "workflowInstance", b"workflowInstance", "workflowSpanID", b"workflowSpanID"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "input", b"input", "name", b"name", "ordering", b"ordering", "parentInstance", b"parentInstance", "parentTraceContext", b"parentTraceContext", "scheduledStartTimestamp", b"scheduledStartTimestamp", "tags", b"tags", "version", b"version", "workflowInstance", b"workflowInstance", "workflowSpanID", b"workflowSpanID"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__ordering: _TypeAlias = _typing.Literal["ordering"]  # noqa: Y015
+    _WhichOneofArgType__ordering: _TypeAlias = _typing.Literal["_ordering", b"_ordering"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__ordering) -> _WhichOneofReturnType__ordering | None: ...
 
 Global___ExecutionStartedEvent: _TypeAlias = ExecutionStartedEvent  # noqa: Y015
 

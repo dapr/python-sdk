@@ -74,6 +74,39 @@ ORCHESTRATION_STATUS_SUSPENDED: OrchestrationStatus.ValueType  # 7
 ORCHESTRATION_STATUS_STALLED: OrchestrationStatus.ValueType  # 8
 Global___OrchestrationStatus: _TypeAlias = OrchestrationStatus  # noqa: Y015
 
+class _OrderingFailurePolicy:
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
+
+class _OrderingFailurePolicyEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_OrderingFailurePolicy.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
+    ORDERING_FAILURE_POLICY_CONTINUE: _OrderingFailurePolicy.ValueType  # 0
+    """Run anyway."""
+    ORDERING_FAILURE_POLICY_BLOCK: _OrderingFailurePolicy.ValueType  # 1
+    """Stay pending, holding up the key, until the failed instance is started
+    again under its instance ID and completes, or is purged.
+    """
+    ORDERING_FAILURE_POLICY_CANCEL: _OrderingFailurePolicy.ValueType  # 2
+    """Complete as terminated without running."""
+
+class OrderingFailurePolicy(_OrderingFailurePolicy, metaclass=_OrderingFailurePolicyEnumTypeWrapper):
+    """OrderingFailurePolicy is what a workflow instance does when the instance
+    before it under its ordering key ran and did not complete successfully: it
+    failed or was terminated. An instance that never ran, such as one
+    cancelled by this policy, is skipped: the instance after it applies its own
+    policy to the same failure.
+    """
+
+ORDERING_FAILURE_POLICY_CONTINUE: OrderingFailurePolicy.ValueType  # 0
+"""Run anyway."""
+ORDERING_FAILURE_POLICY_BLOCK: OrderingFailurePolicy.ValueType  # 1
+"""Stay pending, holding up the key, until the failed instance is started
+again under its instance ID and completes, or is purged.
+"""
+ORDERING_FAILURE_POLICY_CANCEL: OrderingFailurePolicy.ValueType  # 2
+"""Complete as terminated without running."""
+Global___OrderingFailurePolicy: _TypeAlias = OrderingFailurePolicy  # noqa: Y015
+
 class _HistoryPropagationScope:
     ValueType = _typing.NewType("ValueType", _builtins.int)
     V: _TypeAlias = ValueType  # noqa: Y015
@@ -113,6 +146,43 @@ chain. Any propagated history this workflow received from its
 parent is forwarded to the child.
 """
 Global___HistoryPropagationScope: _TypeAlias = HistoryPropagationScope  # noqa: Y015
+
+@_typing.final
+class WorkflowOrdering(_message.Message):
+    """WorkflowOrdering queues a workflow instance behind every other instance of
+    the same app started with the same key: it stays PENDING and runs no
+    workflow code until each instance accepted before it under the key has
+    completed, failed or been terminated. ContinueAsNew does not release the
+    key.
+    """
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    KEY_FIELD_NUMBER: _builtins.int
+    ONPREDECESSORFAILURE_FIELD_NUMBER: _builtins.int
+    key: _builtins.str
+    """key names the queue. Letters, digits, '-' and '_' only, at most 64
+    characters.
+    """
+    onPredecessorFailure: Global___OrderingFailurePolicy.ValueType
+    """onPredecessorFailure is what the instance does when the instance before
+    it under the key did not complete successfully. Unset means CONTINUE.
+    """
+    def __init__(
+        self,
+        *,
+        key: _builtins.str = ...,
+        onPredecessorFailure: Global___OrderingFailurePolicy.ValueType | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_onPredecessorFailure", b"_onPredecessorFailure", "onPredecessorFailure", b"onPredecessorFailure"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_onPredecessorFailure", b"_onPredecessorFailure", "key", b"key", "onPredecessorFailure", b"onPredecessorFailure"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__onPredecessorFailure: _TypeAlias = _typing.Literal["onPredecessorFailure"]  # noqa: Y015
+    _WhichOneofArgType__onPredecessorFailure: _TypeAlias = _typing.Literal["_onPredecessorFailure", b"_onPredecessorFailure"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__onPredecessorFailure) -> _WhichOneofReturnType__onPredecessorFailure | None: ...
+
+Global___WorkflowOrdering: _TypeAlias = WorkflowOrdering  # noqa: Y015
 
 @_typing.final
 class TaskRouter(_message.Message):
