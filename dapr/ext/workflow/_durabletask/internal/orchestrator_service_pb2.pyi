@@ -50,6 +50,17 @@ class _WorkerCapabilityEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_Work
     proxies with a stream idle timeout do not close the stream while no work
     is due. Workers that do not advertise this never receive a health ping.
     """
+    WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE: _WorkerCapability.ValueType  # 4
+    """Indicates that the worker keeps receiving and running workflow work
+    items while its CompleteActivityTask calls are outstanding. The service
+    may then answer CompleteActivityTask for an activity dispatched on this
+    stream only once the result is recorded in the workflow that scheduled
+    it. Recording the result can wait for that workflow's current turn, so
+    a worker that runs activities and workflows on one bounded pool must
+    not advertise this: every thread could wait on a turn that has no
+    thread left to run on. Workers that do not advertise this are answered
+    as soon as the result is accepted.
+    """
 
 class WorkerCapability(_WorkerCapability, metaclass=_WorkerCapabilityEnumTypeWrapper): ...
 
@@ -70,6 +81,17 @@ WORKER_CAPABILITY_HEALTH_PING: WorkerCapability.ValueType  # 3
 service then sends one periodically on the work-item stream so that
 proxies with a stream idle timeout do not close the stream while no work
 is due. Workers that do not advertise this never receive a health ping.
+"""
+WORKER_CAPABILITY_ACTIVITY_COMPLETION_WAITS_FOR_SAVE: WorkerCapability.ValueType  # 4
+"""Indicates that the worker keeps receiving and running workflow work
+items while its CompleteActivityTask calls are outstanding. The service
+may then answer CompleteActivityTask for an activity dispatched on this
+stream only once the result is recorded in the workflow that scheduled
+it. Recording the result can wait for that workflow's current turn, so
+a worker that runs activities and workflows on one bounded pool must
+not advertise this: every thread could wait on a turn that has no
+thread left to run on. Workers that do not advertise this are answered
+as soon as the result is accepted.
 """
 Global___WorkerCapability: _TypeAlias = WorkerCapability  # noqa: Y015
 
@@ -337,6 +359,7 @@ class CreateInstanceRequest(_message.Message):
     ENFORCEUNIQUEINSTANCEID_FIELD_NUMBER: _builtins.int
     ROUTER_FIELD_NUMBER: _builtins.int
     ORDERING_FIELD_NUMBER: _builtins.int
+    PRIORITY_FIELD_NUMBER: _builtins.int
     instanceId: _builtins.str
     name: _builtins.str
     enforceUniqueInstanceId: _builtins.bool
@@ -371,6 +394,10 @@ class CreateInstanceRequest(_message.Message):
         instances of its key. Unset means unordered.
         """
 
+    @_builtins.property
+    def priority(self) -> _orchestration_pb2.Priority:
+        """priority is the caller's priority. Host configuration may override it."""
+
     def __init__(
         self,
         *,
@@ -385,17 +412,22 @@ class CreateInstanceRequest(_message.Message):
         enforceUniqueInstanceId: _builtins.bool = ...,
         router: _orchestration_pb2.TaskRouter | None = ...,
         ordering: _orchestration_pb2.WorkflowOrdering | None = ...,
+        priority: _orchestration_pb2.Priority | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "_router", b"_router", "executionId", b"executionId", "input", b"input", "ordering", b"ordering", "parentTraceContext", b"parentTraceContext", "router", b"router", "scheduledStartTimestamp", b"scheduledStartTimestamp", "version", b"version"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "_priority", b"_priority", "_router", b"_router", "executionId", b"executionId", "input", b"input", "ordering", b"ordering", "parentTraceContext", b"parentTraceContext", "priority", b"priority", "router", b"router", "scheduledStartTimestamp", b"scheduledStartTimestamp", "version", b"version"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "_router", b"_router", "enforceUniqueInstanceId", b"enforceUniqueInstanceId", "executionId", b"executionId", "input", b"input", "instanceId", b"instanceId", "name", b"name", "ordering", b"ordering", "parentTraceContext", b"parentTraceContext", "router", b"router", "scheduledStartTimestamp", b"scheduledStartTimestamp", "tags", b"tags", "version", b"version"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "_priority", b"_priority", "_router", b"_router", "enforceUniqueInstanceId", b"enforceUniqueInstanceId", "executionId", b"executionId", "input", b"input", "instanceId", b"instanceId", "name", b"name", "ordering", b"ordering", "parentTraceContext", b"parentTraceContext", "priority", b"priority", "router", b"router", "scheduledStartTimestamp", b"scheduledStartTimestamp", "tags", b"tags", "version", b"version"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__ordering: _TypeAlias = _typing.Literal["ordering"]  # noqa: Y015
     _WhichOneofArgType__ordering: _TypeAlias = _typing.Literal["_ordering", b"_ordering"]  # noqa: Y015
+    _WhichOneofReturnType__priority: _TypeAlias = _typing.Literal["priority"]  # noqa: Y015
+    _WhichOneofArgType__priority: _TypeAlias = _typing.Literal["_priority", b"_priority"]  # noqa: Y015
     _WhichOneofReturnType__router: _TypeAlias = _typing.Literal["router"]  # noqa: Y015
     _WhichOneofArgType__router: _TypeAlias = _typing.Literal["_router", b"_router"]  # noqa: Y015
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__ordering) -> _WhichOneofReturnType__ordering | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__priority) -> _WhichOneofReturnType__priority | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__router) -> _WhichOneofReturnType__router | None: ...
 

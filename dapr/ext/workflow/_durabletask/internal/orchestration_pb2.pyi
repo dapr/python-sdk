@@ -107,6 +107,32 @@ ORDERING_FAILURE_POLICY_CANCEL: OrderingFailurePolicy.ValueType  # 2
 """Complete as terminated without running."""
 Global___OrderingFailurePolicy: _TypeAlias = OrderingFailurePolicy  # noqa: Y015
 
+class _PriorityLevel:
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
+
+class _PriorityLevelEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_PriorityLevel.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
+    PRIORITY_LEVEL_UNSPECIFIED: _PriorityLevel.ValueType  # 0
+    PRIORITY_LEVEL_BACKGROUND: _PriorityLevel.ValueType  # 1
+    PRIORITY_LEVEL_LOW: _PriorityLevel.ValueType  # 2
+    PRIORITY_LEVEL_NORMAL: _PriorityLevel.ValueType  # 3
+    PRIORITY_LEVEL_HIGH: _PriorityLevel.ValueType  # 4
+    PRIORITY_LEVEL_CRITICAL: _PriorityLevel.ValueType  # 5
+
+class PriorityLevel(_PriorityLevel, metaclass=_PriorityLevelEnumTypeWrapper):
+    """PriorityLevel ranks a workflow's work against other waiting work. A higher
+    value is served first. Unspecified is the same as unset: the host picks.
+    """
+
+PRIORITY_LEVEL_UNSPECIFIED: PriorityLevel.ValueType  # 0
+PRIORITY_LEVEL_BACKGROUND: PriorityLevel.ValueType  # 1
+PRIORITY_LEVEL_LOW: PriorityLevel.ValueType  # 2
+PRIORITY_LEVEL_NORMAL: PriorityLevel.ValueType  # 3
+PRIORITY_LEVEL_HIGH: PriorityLevel.ValueType  # 4
+PRIORITY_LEVEL_CRITICAL: PriorityLevel.ValueType  # 5
+Global___PriorityLevel: _TypeAlias = PriorityLevel  # noqa: Y015
+
 class _HistoryPropagationScope:
     ValueType = _typing.NewType("ValueType", _builtins.int)
     V: _TypeAlias = ValueType  # noqa: Y015
@@ -126,6 +152,13 @@ class _HistoryPropagationScopeEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrappe
     chain. Any propagated history this workflow received from its
     parent is forwarded to the child.
     """
+    HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY: _HistoryPropagationScope.ValueType  # 3
+    """Propagate only the caller's ExecutionStarted event: its name, input,
+    instance and tags, without the events that followed it or any
+    ancestral history. Use it when the child needs to know which run
+    called it but not what that run has done. An engine that predates
+    this value sends OWN_HISTORY instead.
+    """
 
 class HistoryPropagationScope(_HistoryPropagationScope, metaclass=_HistoryPropagationScopeEnumTypeWrapper):
     """HistoryPropagationScope controls how history is propagated to a child
@@ -144,6 +177,13 @@ HISTORY_PROPAGATION_SCOPE_LINEAGE: HistoryPropagationScope.ValueType  # 2
 """Propagate the caller's own history events AND the full ancestral
 chain. Any propagated history this workflow received from its
 parent is forwarded to the child.
+"""
+HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY: HistoryPropagationScope.ValueType  # 3
+"""Propagate only the caller's ExecutionStarted event: its name, input,
+instance and tags, without the events that followed it or any
+ancestral history. Use it when the child needs to know which run
+called it but not what that run has done. An engine that predates
+this value sends OWN_HISTORY instead.
 """
 Global___HistoryPropagationScope: _TypeAlias = HistoryPropagationScope  # noqa: Y015
 
@@ -183,6 +223,38 @@ class WorkflowOrdering(_message.Message):
     def WhichOneof(self, oneof_group: _WhichOneofArgType__onPredecessorFailure) -> _WhichOneofReturnType__onPredecessorFailure | None: ...
 
 Global___WorkflowOrdering: _TypeAlias = WorkflowOrdering  # noqa: Y015
+
+@_typing.final
+class Priority(_message.Message):
+    """Priority orders a workflow's work against other waiting work."""
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    PRIORITYLEVEL_FIELD_NUMBER: _builtins.int
+    FAIRNESSWEIGHT_FIELD_NUMBER: _builtins.int
+    priorityLevel: Global___PriorityLevel.ValueType
+    fairnessWeight: _builtins.int
+    """fairnessWeight is 1 to 1000."""
+    def __init__(
+        self,
+        *,
+        priorityLevel: Global___PriorityLevel.ValueType | None = ...,
+        fairnessWeight: _builtins.int | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_fairnessWeight", b"_fairnessWeight", "_priorityLevel", b"_priorityLevel", "fairnessWeight", b"fairnessWeight", "priorityLevel", b"priorityLevel"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_fairnessWeight", b"_fairnessWeight", "_priorityLevel", b"_priorityLevel", "fairnessWeight", b"fairnessWeight", "priorityLevel", b"priorityLevel"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__fairnessWeight: _TypeAlias = _typing.Literal["fairnessWeight"]  # noqa: Y015
+    _WhichOneofArgType__fairnessWeight: _TypeAlias = _typing.Literal["_fairnessWeight", b"_fairnessWeight"]  # noqa: Y015
+    _WhichOneofReturnType__priorityLevel: _TypeAlias = _typing.Literal["priorityLevel"]  # noqa: Y015
+    _WhichOneofArgType__priorityLevel: _TypeAlias = _typing.Literal["_priorityLevel", b"_priorityLevel"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__fairnessWeight) -> _WhichOneofReturnType__fairnessWeight | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__priorityLevel) -> _WhichOneofReturnType__priorityLevel | None: ...
+
+Global___Priority: _TypeAlias = Priority  # noqa: Y015
 
 @_typing.final
 class TaskRouter(_message.Message):
