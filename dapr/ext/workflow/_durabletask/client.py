@@ -307,6 +307,7 @@ class TaskHubGrpcClient:
         start_at: Optional[datetime] = None,
         reuse_id_policy: Optional[WorkflowIdReusePolicy] = None,
         app_id: Optional[str] = None,
+        ordering: Optional[pb.WorkflowOrdering] = None,
     ) -> str:
         res = self.schedule_new_orchestration_with_result(
             orchestrator,
@@ -314,6 +315,7 @@ class TaskHubGrpcClient:
             instance_id=instance_id,
             start_at=start_at,
             app_id=app_id,
+            ordering=ordering,
         )
         return res.instanceId
 
@@ -325,6 +327,7 @@ class TaskHubGrpcClient:
         instance_id: Optional[str] = None,
         start_at: Optional[datetime] = None,
         app_id: Optional[str] = None,
+        ordering: Optional[pb.WorkflowOrdering] = None,
     ) -> pb.CreateInstanceResponse:
         """Like schedule_new_orchestration, but returns the sidecar's whole response.
 
@@ -344,6 +347,7 @@ class TaskHubGrpcClient:
             scheduledStartTimestamp=helpers.new_timestamp(start_at) if start_at else None,
             version=wrappers_pb2.StringValue(value=''),
             router=new_task_router(app_id),
+            ordering=ordering,
         )
 
         self._logger.info(f"Starting new '{name}' instance with ID = '{req.instanceId}'.")
