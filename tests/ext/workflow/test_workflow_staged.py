@@ -27,7 +27,9 @@ import dapr.ext.workflow._durabletask.internal.protos as pb
 from dapr.conf import settings
 from dapr.ext.workflow import (
     DaprWorkflowClient,
+    OrderingFailurePolicy,
     WorkflowOperationResult,
+    WorkflowOrdering,
     WorkflowRerunResult,
     WorkflowScheduleResult,
 )
@@ -36,6 +38,7 @@ from dapr.ext.workflow.aio import DaprWorkflowClient as AsyncDaprWorkflowClient
 INSTANCE_ID = 'instance001'
 NEW_INSTANCE_ID = 'instance002'
 TARGET_APP_ID = 'appB'
+ORDERING = WorkflowOrdering('customer-orders', OrderingFailurePolicy.BLOCK)
 
 
 class _StagingSidecar(stubs.TaskHubSidecarServiceServicer):
@@ -135,11 +138,12 @@ class StagedOperationsTest(_SidecarTestMixin, unittest.TestCase):
 
     def test_result_methods_send_the_same_requests_as_the_plain_ones(self) -> None:
         self.wf_client.schedule_new_workflow_with_result(
-            'wf', input={'n': 1}, instance_id=INSTANCE_ID, app_id=TARGET_APP_ID
+            'wf', input={'n': 1}, instance_id=INSTANCE_ID, app_id=TARGET_APP_ID, ordering=ORDERING
         )
         start_request = self.sidecar.requests['StartInstance']
+        self.assertEqual(ORDERING.to_proto(), start_request.ordering)
         self.wf_client.schedule_new_workflow(
-            'wf', input={'n': 1}, instance_id=INSTANCE_ID, app_id=TARGET_APP_ID
+            'wf', input={'n': 1}, instance_id=INSTANCE_ID, app_id=TARGET_APP_ID, ordering=ORDERING
         )
         self.assertEqual(start_request, self.sidecar.requests['StartInstance'])
 
@@ -209,6 +213,14 @@ class AsyncStagedOperationsTest(_SidecarTestMixin, unittest.IsolatedAsyncioTestC
                     INSTANCE_ID, 3, new_instance_id=NEW_INSTANCE_ID
                 )
                 self.assertEqual(WorkflowRerunResult(NEW_INSTANCE_ID, staged), rerun_result)
+
+    async def test_schedule_with_result_forwards_ordering(self) -> None:
+        self.sidecar.staged = True
+        result = await self.wf_client.schedule_new_workflow_with_result(
+            'wf', instance_id=INSTANCE_ID, ordering=ORDERING
+        )
+        self.assertEqual(WorkflowScheduleResult(INSTANCE_ID, True), result)
+        self.assertEqual(ORDERING.to_proto(), self.sidecar.requests['StartInstance'].ordering)
 
     async def test_plain_methods_keep_their_return_values_when_staged(self) -> None:
         self.sidecar.staged = True
