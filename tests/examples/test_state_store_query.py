@@ -40,8 +40,12 @@ def import_data(mongodb, dapr):
     ``components-contrib/state/mongodb/mongodb.go``), and the query example
     reads these back through the same component. Writing raw documents with
     pymongo would skip that encoding and the query would return nothing.
+
+    The seeding sidecar must use the same app ID as the querying app: Dapr
+    prefixes state keys with the app ID, and the query API only returns the
+    rows under the calling app's prefix.
     """
-    dapr.start('--app-id demo --dapr-http-port 3500 --resources-path components')
+    dapr.start('--app-id queryexample --dapr-http-port 3500 --resources-path components')
     dataset = (EXAMPLES_DIR / 'state_store_query' / 'dataset.json').read_text()
     httpx.post(
         'http://localhost:3500/v1.0/state/statestore',
