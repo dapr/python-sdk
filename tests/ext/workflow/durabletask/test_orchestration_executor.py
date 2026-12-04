@@ -2823,3 +2823,329 @@ def test_unexpected_event_is_logged_again_on_next_execution(
             assert [r.getMessage() for r in caplog.records] == [
                 f'{TEST_INSTANCE_ID}: Ignoring unexpected {event_name} event with ID = 5.',
             ]
+
+
+def _detached_started_events(
+    orchestrator_name: str, instance_id: str = TEST_INSTANCE_ID
+) -> list[pb.HistoryEvent]:
+    return [
+        helpers.new_workflow_started_event(),
+        helpers.new_execution_started_event(orchestrator_name, instance_id, encoded_input=None),
+    ]
+
+
+def test_detached_workflow_action():
+    """Tests the shape of the action emitted by a detached workflow spawn"""
+    start_at = datetime(2030, 1, 2, 3, 4, 5)
+    returned_ids: list[str] = []
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        spawned_id = ctx.schedule_new_detached_workflow(
+            'detached', input={'a': 1}, instance_id='my-id', start_at=start_at
+        )
+        returned_ids.append(spawned_id)
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, [], _detached_started_events(orchestrator_name))
+    actions = result.actions
+
+    assert returned_ids == ['my-id']
+    assert len(actions) == 2
+    assert actions[0].id == 1
+    assert actions[0].HasField('createDetachedWorkflow')
+    assert actions[0].createDetachedWorkflow.name == 'detached'
+    assert actions[0].createDetachedWorkflow.instanceId == 'my-id'
+    assert actions[0].createDetachedWorkflow.input.value == json.dumps({'a': 1})
+    assert actions[0].createDetachedWorkflow.scheduledStartTimestamp.ToDatetime() == start_at
+    assert actions[1].HasField('createTimer')
+
+
+def test_detached_workflow_default_instance_ids():
+    """Tests that only default-ID spawns advance the default-ID counter"""
+
+    def detached(ctx: task.OrchestrationContext, _):
+        pass
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        return [
+            ctx.schedule_new_detached_workflow(detached),
+            ctx.schedule_new_detached_workflow(detached, instance_id='explicit'),
+            ctx.schedule_new_detached_workflow(detached),
+        ]
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, [], _detached_started_events(orchestrator_name))
+    actions = result.actions
+
+    expected_ids = [f'{TEST_INSTANCE_ID}-0', 'explicit', f'{TEST_INSTANCE_ID}-1']
+    assert len(actions) == 4
+    assert [a.createDetachedWorkflow.instanceId for a in actions[:3]] == expected_ids
+    assert [a.createDetachedWorkflow.name for a in actions[:3]] == ['detached'] * 3
+    assert not actions[0].createDetachedWorkflow.HasField('scheduledStartTimestamp')
+    assert actions[3].completeWorkflow.workflowStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert actions[3].completeWorkflow.result.value == json.dumps(expected_ids)
+
+
+def test_detached_workflow_router_with_app_id():
+    """Tests that the detached spawn action carries the router fields when app_id is given"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        ctx.schedule_new_detached_workflow('detached', app_id='target-app')
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    new_events = _detached_started_events(orchestrator_name)
+    new_events[1].router.sourceAppID = 'source-app'
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, [], new_events)
+
+    action = result.actions[0]
+    assert action.HasField('createDetachedWorkflow')
+    assert action.router.sourceAppID == 'source-app'
+    assert action.router.targetAppID == 'target-app'
+
+
+def test_detached_workflow_spawn_then_return():
+    """Tests that a spawn right before the workflow returns is sent with the completion"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        return ctx.schedule_new_detached_workflow('detached')
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, [], _detached_started_events(orchestrator_name))
+    actions = result.actions
+
+    assert len(actions) == 2
+    assert actions[0].id == 1
+    assert actions[0].createDetachedWorkflow.instanceId == f'{TEST_INSTANCE_ID}-0'
+    assert actions[1].id == 2
+    assert actions[1].completeWorkflow.workflowStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+
+
+def test_detached_workflow_replay_retires_pending_action():
+    """Tests that the created event in history stops the spawn from being sent again"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        spawned_id = ctx.schedule_new_detached_workflow('detached')
+        yield ctx.create_timer(timedelta(hours=1))
+        return spawned_id
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    fire_at = datetime(2030, 1, 1)
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_detached_workflow_created_event(1, f'{TEST_INSTANCE_ID}-0'),
+        helpers.new_timer_created_event(2, fire_at),
+    ]
+    new_events = [helpers.new_timer_fired_event(2, fire_at)]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert complete_action.result.value == json.dumps(f'{TEST_INSTANCE_ID}-0')
+
+
+def test_detached_workflow_rerun_returns_recorded_instance_ids():
+    """Tests that a rerun under a new instance ID gets the instance IDs recorded in history
+    back, for default and explicit IDs, and does not spawn those workflows again"""
+
+    def dummy_activity(ctx, _):
+        pass
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        default_id = ctx.schedule_new_detached_workflow('detached')
+        explicit_id = ctx.schedule_new_detached_workflow('detached', instance_id='explicit-new')
+        yield ctx.call_activity(dummy_activity)
+        fresh_id = ctx.schedule_new_detached_workflow('detached')
+        return [default_id, explicit_id, fresh_id]
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    rerun_instance_id = 'rerun-456'
+    old_events = _detached_started_events(orchestrator_name, rerun_instance_id) + [
+        helpers.new_detached_workflow_created_event(1, f'{TEST_INSTANCE_ID}-0'),
+        helpers.new_detached_workflow_created_event(2, 'explicit-old'),
+        helpers.new_task_scheduled_event(3, task.get_name(dummy_activity)),
+    ]
+    new_events = [helpers.new_task_completed_event(3)]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(rerun_instance_id, old_events, new_events)
+    actions = result.actions
+
+    fresh_id = f'{rerun_instance_id}-1'
+    assert len(actions) == 2
+    assert actions[0].id == 4
+    assert actions[0].createDetachedWorkflow.instanceId == fresh_id
+    assert actions[1].completeWorkflow.workflowStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert actions[1].completeWorkflow.result.value == json.dumps(
+        [f'{TEST_INSTANCE_ID}-0', 'explicit-old', fresh_id]
+    )
+
+
+def test_nondeterminism_detached_workflow_created_no_action():
+    """Tests the non-determinism detection when history has a detached spawn the code does not"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_detached_workflow_created_event(2, 'detached-123'),
+    ]
+    new_events = [helpers.new_timer_fired_event(1, datetime(2030, 1, 1))]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete_action.failureDetails.errorType == 'NonDeterminismError'
+    assert 'schedule_new_detached_workflow' in complete_action.failureDetails.errorMessage
+
+
+def test_nondeterminism_detached_workflow_created_wrong_action_type():
+    """Tests the non-determinism detection when the code schedules a timer where history
+    has a detached spawn"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_detached_workflow_created_event(1, 'detached-123'),
+    ]
+    new_events = [helpers.new_timer_fired_event(1, datetime(2030, 1, 1))]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete_action.failureDetails.errorType == 'NonDeterminismError'
+    assert 'schedule_new_detached_workflow' in complete_action.failureDetails.errorMessage
+    assert 'create_timer' in complete_action.failureDetails.errorMessage
+
+
+def test_nondeterminism_detached_workflow_created_instance_id_mismatch():
+    """Tests the non-determinism detection when the created event names another instance ID.
+    The event is in the new events, so the recorded ID does not override the scheduled one."""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        ctx.schedule_new_detached_workflow('detached', instance_id='scheduled-id')
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    old_events = _detached_started_events(orchestrator_name)
+    new_events = [helpers.new_detached_workflow_created_event(1, 'recorded-id')]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete_action.failureDetails.errorType == 'NonDeterminismError'
+    assert 'scheduled-id' in complete_action.failureDetails.errorMessage
+    assert 'recorded-id' in complete_action.failureDetails.errorMessage
+
+
+@pytest.mark.parametrize('name_recorded', ['detached', ''])
+def test_detached_workflow_replay_name_match_retires_pending_action(name_recorded):
+    """Tests that a created event with the same workflow name, or with no name (written by an
+    older runtime), retires the pending spawn"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        spawned_id = ctx.schedule_new_detached_workflow('detached')
+        yield ctx.create_timer(timedelta(hours=1))
+        return spawned_id
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    fire_at = datetime(2030, 1, 1)
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_detached_workflow_created_event(1, f'{TEST_INSTANCE_ID}-0', name_recorded),
+        helpers.new_timer_created_event(2, fire_at),
+    ]
+    new_events = [helpers.new_timer_fired_event(2, fire_at)]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert complete_action.result.value == json.dumps(f'{TEST_INSTANCE_ID}-0')
+
+
+def test_nondeterminism_detached_workflow_created_name_mismatch():
+    """Tests the non-determinism detection when the replayed code spawns another workflow at
+    the same position. The instance ID comes from history, so only the name can differ."""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        ctx.schedule_new_detached_workflow('name-scheduled')
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_detached_workflow_created_event(1, 'recorded-id', 'name-recorded'),
+    ]
+    new_events = [helpers.new_timer_created_event(2, datetime(2030, 1, 1))]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete_action.failureDetails.errorType == 'NonDeterminismError'
+    assert 'name-scheduled' in complete_action.failureDetails.errorMessage
+    assert 'name-recorded' in complete_action.failureDetails.errorMessage
+    assert 'recorded-id' in complete_action.failureDetails.errorMessage
+
+
+def test_detached_workflow_empty_instance_id_fails():
+    """Tests that an empty instance ID is rejected instead of falling back to the default"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        return ctx.schedule_new_detached_workflow('detached', instance_id='')
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, [], _detached_started_events(orchestrator_name))
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete_action.failureDetails.errorType == 'ValueError'
+    assert 'instance_id' in complete_action.failureDetails.errorMessage
+
+    ctx = worker._RuntimeOrchestrationContext(TEST_INSTANCE_ID)
+    with pytest.raises(ValueError):
+        ctx.schedule_new_detached_workflow('detached', instance_id='')
+    with pytest.raises(ValueError):
+        ctx.schedule_new_detached_workflow('')

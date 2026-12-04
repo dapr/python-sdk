@@ -337,6 +337,29 @@ When you run the example, you will see output like this:
 ...
 ```
 
+### Detached Workflow
+
+This example demonstrates how to schedule a detached workflow: a new top-level workflow with no link back to the workflow that scheduled it. The call returns the new instance ID right away and there is nothing to `yield`. The Dapr CLI can be started using the following command:
+
+```sh
+dapr run --app-id wfexample
+```
+
+In a separate terminal window, run the following command to start the Python workflow app:
+
+```sh
+python3 detached_workflow.py
+```
+
+When you run the example, you will see output like this:
+```
+...
+*** Scheduled detached workflow 29a7592a1e874b07aad2bb58de309a51-0
+*** Detached workflow 29a7592a1e874b07aad2bb58de309a51-0 called with order-1234
+*** Detached workflow result: "audit completed for order-1234"
+...
+```
+
 
 ### Multi-app Workflows
 

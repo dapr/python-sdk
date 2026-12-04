@@ -191,6 +191,42 @@ class WorkflowContext(ABC):
         """
         pass
 
+    def schedule_new_detached_workflow(
+        self,
+        workflow: Workflow | str,
+        *,
+        input: TInput | None = None,
+        instance_id: str | None = None,
+        start_at: datetime | None = None,
+        app_id: str | None = None,
+    ) -> str:
+        """Schedule a new workflow instance with no link back to this one.
+
+        Unlike `call_child_workflow`, the new instance has no parent: its result
+        and failures do not flow back, and the instance ID is returned right away
+        instead of a task to yield.
+
+        On replay, the Nth call returns the instance ID that history recorded for
+        the Nth detached spawn, even when `instance_id` is given. A rerun of this
+        workflow (which runs under a new instance ID) therefore points at the
+        instance that was already spawned instead of spawning a second one.
+
+        Args:
+            workflow: The workflow function to start, or its name for multi-app
+                workflows.
+            input: The optional JSON-serializable input for the new instance.
+            instance_id: The ID of the new instance. Defaults to
+                `<this instance ID>-<n>`, where n counts the default-ID calls made
+                so far in this execution. An empty string is rejected.
+            start_at: The optional time at which the new instance should start.
+            app_id: The app ID that will run the new instance. Defaults to the
+                app running this workflow.
+
+        Returns:
+            The instance ID of the new workflow.
+        """
+        raise NotImplementedError('schedule_new_detached_workflow is not supported')
+
     @abstractmethod
     def get_propagated_history(self) -> Optional[PropagatedHistory]:
         """Return history propagated from a parent workflow, or ``None`` if
