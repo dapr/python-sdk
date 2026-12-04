@@ -1543,8 +1543,10 @@ class _RuntimeOrchestrationContext(
         self._applied_patches: dict[str, bool] = {}
         self._encountered_patches: list[str] = []
         self._propagated_history: Optional[PropagatedHistory] = None
-        self._recorded_detached_ids: list[str] = []
+        # (event ID, instance ID) of each detached spawn recorded in past history.
+        self._recorded_detached: list[tuple[int, str]] = []
         self._detached_call_index = 0
+        self._retired_detached_event_ids: set[int] = set()
         self._default_detached_counter = 0
 
     def set_propagated_history(self, history: Optional[PropagatedHistory]) -> None:
@@ -1866,8 +1868,16 @@ class _RuntimeOrchestrationContext(
         # On replay the spawn at this position already happened: return the ID
         # recorded in history, which differs from the one computed above when this
         # orchestration's own instance ID changed (rerun).
-        if self._detached_call_index < len(self._recorded_detached_ids):
-            instance_id = self._recorded_detached_ids[self._detached_call_index]
+        #
+        # A recorded spawn whose event ID is still ahead of this call belongs to a later
+        # call: the spawn in between is missing from history because its dispatch failed
+        # and is being retried, so this call is still new.
+        is_replayed = (
+            self._detached_call_index < len(self._recorded_detached)
+            and self._recorded_detached[self._detached_call_index][0] <= self._sequence_number + 1
+        )
+        if is_replayed:
+            instance_id = self._recorded_detached[self._detached_call_index][1]
 
         encoded_input = shared.to_json(input) if input is not None else None
         router = pb.TaskRouter()
@@ -1882,7 +1892,8 @@ class _RuntimeOrchestrationContext(
         )
         # Advanced only once the action is queued, so a call that raises does not shift later calls
         # onto the wrong recorded ID.
-        self._detached_call_index += 1
+        if is_replayed:
+            self._detached_call_index += 1
         return instance_id
 
     def call_activity_function_helper(
@@ -2114,11 +2125,16 @@ class _OrchestrationExecutor:
 
         ctx = _RuntimeOrchestrationContext(instance_id)
         ctx.set_propagated_history(propagated_history)
-        ctx._recorded_detached_ids = [
-            old_event.detachedWorkflowInstanceCreated.instanceId
-            for old_event in old_events
-            if old_event.HasField('detachedWorkflowInstanceCreated')
-        ]
+        for old_event in old_events:
+            if not old_event.HasField('detachedWorkflowInstanceCreated'):
+                continue
+            # A repeated event ID is a duplicate left by a worker that sent the spawn twice.
+            # Only the first one stands for a call.
+            if ctx._recorded_detached and ctx._recorded_detached[-1][0] >= old_event.eventId:
+                continue
+            ctx._recorded_detached.append(
+                (old_event.eventId, old_event.detachedWorkflowInstanceCreated.instanceId)
+            )
         try:
             # Rebuild local state by replaying old history into the orchestrator function
             self._logger.debug(
@@ -2142,6 +2158,11 @@ class _OrchestrationExecutor:
             ctx.set_version_not_registered()
         except Exception as ex:
             # Unhandled exceptions fail the orchestration
+            if isinstance(ex, task.NonDeterminismError):
+                # The workflow may have returned before its history was checked, for example
+                # when it spawns a detached workflow and returns. The replay failure
+                # replaces that completion.
+                ctx._is_complete = False
             ctx.set_failed(ex)
 
         if not ctx._is_complete:
@@ -2525,6 +2546,10 @@ class _OrchestrationExecutor:
                 # Confirms the detached workflow was scheduled: retire the pending action
                 # so it is not scheduled again. There is no task to complete.
                 task_id = event.eventId
+                # A second event for an event ID that already matched is a duplicate left by
+                # a worker that sent the spawn twice.
+                if task_id in ctx._retired_detached_event_ids:
+                    return
                 instance_id_recorded = event.detachedWorkflowInstanceCreated.instanceId
                 method_name = task.get_name(ctx.schedule_new_detached_workflow)
                 if task_id in ctx._pending_actions and ph.is_optional_timer_action(
@@ -2553,6 +2578,7 @@ class _OrchestrationExecutor:
                         f"current execution scheduled workflow '{name_scheduled}'."
                     )
                 del ctx._pending_actions[task_id]
+                ctx._retired_detached_event_ids.add(task_id)
             else:
                 eventType = event.WhichOneof('eventType')
                 raise task.WorkflowStateError(
