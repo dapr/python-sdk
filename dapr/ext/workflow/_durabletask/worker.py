@@ -2130,11 +2130,13 @@ class _OrchestrationExecutor:
                 continue
             # A repeated event ID is a duplicate left by a worker that sent the spawn twice.
             # Only the first one stands for a call.
-            if ctx._recorded_detached and ctx._recorded_detached[-1][0] >= old_event.eventId:
+            if any(event_id == old_event.eventId for event_id, _ in ctx._recorded_detached):
                 continue
             ctx._recorded_detached.append(
                 (old_event.eventId, old_event.detachedWorkflowInstanceCreated.instanceId)
             )
+        # A retried partial dispatch records an earlier spawn after a later one.
+        ctx._recorded_detached.sort(key=lambda recorded: recorded[0])
         try:
             # Rebuild local state by replaying old history into the orchestrator function
             self._logger.debug(
