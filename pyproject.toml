@@ -345,4 +345,4 @@ source = ['dapr', 'flask_dapr']
 # Leading ** keeps the pattern cwd-independent: coverage absolutizes
 # non-wildcard patterns against the invocation directory, so a bare
 # 'dapr/proto/**' only matches when run from the repo root.
-omit = ['**/dapr/proto/**']
+omit = ['**/dapr/proto/**', '**/_durabletask/internal/*_pb2*.py']

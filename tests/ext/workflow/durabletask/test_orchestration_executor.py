@@ -3231,3 +3231,68 @@ def test_detached_workflow_empty_instance_id_fails():
         ctx.schedule_new_detached_workflow('detached', instance_id='')
     with pytest.raises(ValueError):
         ctx.schedule_new_detached_workflow('')
+
+
+def test_detached_workflow_replay_matches_spawn_recorded_before_optional_timer():
+    """Tests that a history written before indefinite external event waits scheduled a
+    timer still retires the spawn, which it records one event ID lower"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        ctx.wait_for_external_event('signal')
+        spawned_id = ctx.schedule_new_detached_workflow('detached')
+        yield ctx.create_timer(timedelta(hours=1))
+        return spawned_id
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    fire_at = datetime(2030, 1, 1)
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_detached_workflow_created_event(1, 'recorded-id'),
+        helpers.new_timer_created_event(2, fire_at),
+    ]
+    new_events = [helpers.new_timer_fired_event(2, fire_at)]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = get_and_validate_single_complete_workflow_action(result.actions)
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_COMPLETED
+    assert complete_action.result.value == json.dumps('recorded-id')
+
+
+def test_nondeterminism_detached_workflow_scheduled_where_history_has_activity():
+    """Tests the non-determinism detection when the code spawns a detached workflow where
+    history has an activity"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        ctx.schedule_new_detached_workflow('detached')
+        yield ctx.create_timer(timedelta(hours=1))
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    old_events = _detached_started_events(orchestrator_name) + [
+        helpers.new_task_scheduled_event(1, 'activity'),
+    ]
+    new_events = [helpers.new_task_completed_event(1, json.dumps('done'))]
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, old_events, new_events)
+
+    complete_action = next(
+        a.completeWorkflow for a in result.actions if a.HasField('completeWorkflow')
+    )
+    assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+    assert complete_action.failureDetails.errorType == 'NonDeterminismError'
+    assert 'schedule_new_detached_workflow' in complete_action.failureDetails.errorMessage
+
+
+def test_detached_workflow_not_supported_by_base_contexts():
+    """Tests that a context which does not implement detached workflows says so"""
+    from dapr.ext.workflow.workflow_context import WorkflowContext
+
+    with pytest.raises(NotImplementedError):
+        task.OrchestrationContext.schedule_new_detached_workflow(None, 'detached')
+    with pytest.raises(NotImplementedError):
+        WorkflowContext.schedule_new_detached_workflow(None, 'detached')
