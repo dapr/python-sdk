@@ -8,5 +8,6 @@ coverage:
 
 ignore:
   - dapr/proto                  # - Generated GRPC client
+  - dapr/ext/workflow/_durabletask/internal/*_pb2*.py  # - Generated durabletask protos
   - tests                       # - tests (includes tests/ext/<name>/ for all extensions)
   - .venv                       # - environment
