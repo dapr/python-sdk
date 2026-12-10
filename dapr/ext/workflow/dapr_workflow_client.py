@@ -42,6 +42,7 @@ from dapr.ext.workflow.workflow_operation_result import (
     WorkflowRerunResult,
     WorkflowScheduleResult,
 )
+from dapr.ext.workflow.workflow_ordering import WorkflowOrdering
 from dapr.ext.workflow.workflow_state import WorkflowState
 
 T = TypeVar('T')
@@ -135,6 +136,7 @@ class DaprWorkflowClient:
         start_at: Optional[datetime] = None,
         reuse_id_policy: Optional[client.WorkflowIdReusePolicy] = None,
         app_id: Optional[str] = None,
+        ordering: Optional[WorkflowOrdering] = None,
     ) -> str:
         """Schedules a new workflow instance for execution.
 
@@ -154,6 +156,9 @@ class DaprWorkflowClient:
             app's WorkflowAccessPolicy governs whether this operation is permitted.
             Requires a Dapr runtime with cross-app workflow support; older runtimes
             ignore app_id and apply the operation to the local app.
+            ordering: The optional ordering of the workflow. See WorkflowOrdering.
+            Requires a Dapr runtime with workflow ordering support (1.20 or later); older
+            runtimes ignore ordering and start the workflow right away.
 
         Returns:
             The ID of the scheduled workflow instance.
@@ -175,6 +180,7 @@ class DaprWorkflowClient:
             start_at=start_at,
             reuse_id_policy=reuse_id_policy,
             app_id=app_id,
+            ordering=ordering.to_proto() if ordering is not None else None,
         )
 
     def schedule_new_workflow_with_result(
@@ -185,6 +191,7 @@ class DaprWorkflowClient:
         instance_id: Optional[str] = None,
         start_at: Optional[datetime] = None,
         app_id: Optional[str] = None,
+        ordering: Optional[WorkflowOrdering] = None,
     ) -> WorkflowScheduleResult:
         """Schedules a new workflow instance, and reports whether the sidecar staged it.
 
@@ -205,6 +212,7 @@ class DaprWorkflowClient:
             be scheduled immediately.
             app_id: The optional ID of another app to schedule the workflow on. See
             schedule_new_workflow.
+            ordering: The optional ordering of the workflow. See schedule_new_workflow.
 
         Returns:
             The ID of the scheduled workflow instance, and whether the sidecar staged the start.
@@ -215,6 +223,7 @@ class DaprWorkflowClient:
             instance_id=instance_id,
             start_at=start_at,
             app_id=app_id,
+            ordering=ordering.to_proto() if ordering is not None else None,
         )
         return WorkflowScheduleResult(instance_id=res.instanceId, staged=res.staged)
 

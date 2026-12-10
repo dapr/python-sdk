@@ -39,6 +39,7 @@ from dapr.ext.workflow.workflow_operation_result import (
     WorkflowRerunResult,
     WorkflowScheduleResult,
 )
+from dapr.ext.workflow.workflow_ordering import OrderingFailurePolicy, WorkflowOrdering
 from dapr.ext.workflow.workflow_runtime import WorkflowRuntime, alternate_name
 from dapr.ext.workflow.workflow_state import WorkflowState, WorkflowStatus
 
@@ -53,6 +54,8 @@ __all__ = [
     'WorkflowHistoryEventType',
     'WorkflowInstanceIdPage',
     'WorkflowScheduleResult',
+    'WorkflowOrdering',
+    'OrderingFailurePolicy',
     'WorkflowOperationResult',
     'WorkflowRerunResult',
     'UNSET',

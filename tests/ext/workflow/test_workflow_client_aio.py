@@ -26,6 +26,7 @@ from grpc import StatusCode
 from grpc.aio import AioRpcError
 
 from dapr.conf import settings
+from dapr.ext.workflow import OrderingFailurePolicy, WorkflowOrdering
 from dapr.ext.workflow._durabletask import client
 from dapr.ext.workflow.aio import DaprWorkflowClient
 from dapr.ext.workflow.dapr_workflow_context import DaprWorkflowContext
@@ -56,6 +57,7 @@ class FakeAsyncTaskHubGrpcClient:
     def __init__(self):
         self.last_scheduled_workflow_name = None
         self.last_app_id = None
+        self.last_ordering = None
 
     def _record_router(self, app_id):
         self.last_app_id = app_id
@@ -69,8 +71,10 @@ class FakeAsyncTaskHubGrpcClient:
         start_at,
         reuse_id_policy: Union[client.WorkflowIdReusePolicy, None] = None,
         app_id=None,
+        ordering=None,
     ):
         self.last_scheduled_workflow_name = workflow
+        self.last_ordering = ordering
         self._record_router(app_id)
         return mock_schedule_result
 
@@ -294,6 +298,18 @@ class WorkflowClientAioTest(unittest.IsolatedAsyncioTestCase):
             )
             assert result == mock_schedule_result
             assert fake_client.last_scheduled_workflow_name == 'my_registered_workflow'
+            assert fake_client.last_ordering is None
+
+    async def test_schedule_workflow_forwards_ordering(self):
+        fake_client = FakeAsyncTaskHubGrpcClient()
+        with mock.patch(
+            'dapr.ext.workflow._durabletask.aio.client.AsyncTaskHubGrpcClient',
+            return_value=fake_client,
+        ):
+            wf_client = DaprWorkflowClient()
+            ordering = WorkflowOrdering('customer-orders', OrderingFailurePolicy.BLOCK)
+            await wf_client.schedule_new_workflow(workflow='wf', ordering=ordering)
+            assert fake_client.last_ordering == ordering.to_proto()
 
     async def test_schedule_workflow_reuse_id_policy_is_deprecated(self):
         fake_client = FakeAsyncTaskHubGrpcClient()
