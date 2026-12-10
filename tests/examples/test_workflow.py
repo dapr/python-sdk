@@ -51,6 +51,8 @@ EXPECTED_HISTORY_PROPAGATION = [
     "*** process_payment received parent context for merchant 'merchant-42'",
     '*** log_summary saw parent on app',
     'validate_merchant -> completed=True output={"merchant_id": "merchant-42", "valid": true}',
+    '*** identify_caller: called by merchant_checkout with input "merchant-42"',
+    '*** caller instance matches: True',
     '*** workflow completed: status=COMPLETED',
 ]
 
