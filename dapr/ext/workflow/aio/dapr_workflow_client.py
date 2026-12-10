@@ -16,7 +16,7 @@ limitations under the License.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, AsyncIterator, Optional, TypeVar, Union
+from typing import Any, AsyncIterator, Optional, Sequence, TypeVar, Union
 from warnings import warn
 
 from grpc import StatusCode
@@ -29,6 +29,7 @@ from dapr.conf import settings
 from dapr.conf.helpers import GrpcEndpoint
 from dapr.ext.workflow._durabletask import client
 from dapr.ext.workflow._durabletask.aio import client as aioclient
+from dapr.ext.workflow._durabletask.aio.internal.shared import ClientInterceptor
 from dapr.ext.workflow.dapr_workflow_client import _workflow_name
 from dapr.ext.workflow.logger import Logger, LoggerOptions
 from dapr.ext.workflow.util import get_grpc_channel_options, getAddress
@@ -66,6 +67,7 @@ class DaprWorkflowClient:
         logger_options: Optional[LoggerOptions] = None,
         max_grpc_message_length: Optional[int] = None,
         api_timeout_seconds: Optional[float] = None,
+        interceptors: Optional[Sequence[ClientInterceptor]] = None,
     ):
         """Initializes the async workflow client.
 
@@ -88,6 +90,10 @@ class DaprWorkflowClient:
                 and to no deadline when that is unset. It does not apply to
                 ``wait_for_workflow_start`` and ``wait_for_workflow_completion``, which are
                 bounded only by their own ``timeout_in_seconds``.
+            interceptors: Additional gRPC client interceptors applied to every call this client
+                makes to the sidecar, for example to add request metadata or record tracing
+                and metrics. The built-in timeout interceptor is always appended after these.
+                ``None`` (the default) adds none.
 
         Raises:
             ValueError: If ``api_timeout_seconds`` is not greater than 0.
@@ -107,13 +113,14 @@ class DaprWorkflowClient:
         options = self._logger.get_options()
         channel_options = get_grpc_channel_options(max_grpc_message_length)
         timeout_interceptor = DaprClientTimeoutInterceptorAsync(api_timeout_seconds)
+        all_interceptors = [*(interceptors or ()), timeout_interceptor]
         self.__obj = aioclient.AsyncTaskHubGrpcClient(
             host_address=uri.endpoint,
             metadata=metadata,
             secure_channel=uri.tls,
             log_handler=options.log_handler,
             log_formatter=options.log_formatter,
-            interceptors=[timeout_interceptor],
+            interceptors=all_interceptors,
             channel_options=channel_options,
         )
 
