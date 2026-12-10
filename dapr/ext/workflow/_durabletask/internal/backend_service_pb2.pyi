@@ -407,6 +407,7 @@ class BackendWorkflowStateMetadata(_message.Message):
     SIGNATURELENGTH_FIELD_NUMBER: _builtins.int
     SIGNINGCERTIFICATELENGTH_FIELD_NUMBER: _builtins.int
     EXTERNALSIGNINGCERTIFICATELENGTH_FIELD_NUMBER: _builtins.int
+    ORDERING_FIELD_NUMBER: _builtins.int
     inboxLength: _builtins.int
     historyLength: _builtins.int
     generation: _builtins.int
@@ -422,6 +423,12 @@ class BackendWorkflowStateMetadata(_message.Message):
     cleared on instance purge. Subject to the same maxStateEntries
     tampering bound.
     """
+    @_builtins.property
+    def ordering(self) -> Global___BackendWorkflowOrderingMetadata:
+        """ordering is the instance's place in its ordering key's queue. Unset for
+        an instance created without an ordering key.
+        """
+
     def __init__(
         self,
         *,
@@ -431,11 +438,62 @@ class BackendWorkflowStateMetadata(_message.Message):
         signatureLength: _builtins.int = ...,
         signingCertificateLength: _builtins.int = ...,
         externalSigningCertificateLength: _builtins.int = ...,
+        ordering: Global___BackendWorkflowOrderingMetadata | None = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["externalSigningCertificateLength", b"externalSigningCertificateLength", "generation", b"generation", "historyLength", b"historyLength", "inboxLength", b"inboxLength", "signatureLength", b"signatureLength", "signingCertificateLength", b"signingCertificateLength"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "ordering", b"ordering"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_ordering", b"_ordering", "externalSigningCertificateLength", b"externalSigningCertificateLength", "generation", b"generation", "historyLength", b"historyLength", "inboxLength", b"inboxLength", "ordering", b"ordering", "signatureLength", b"signatureLength", "signingCertificateLength", b"signingCertificateLength"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__ordering: _TypeAlias = _typing.Literal["ordering"]  # noqa: Y015
+    _WhichOneofArgType__ordering: _TypeAlias = _typing.Literal["_ordering", b"_ordering"]  # noqa: Y015
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__ordering) -> _WhichOneofReturnType__ordering | None: ...
 
 Global___BackendWorkflowStateMetadata: _TypeAlias = BackendWorkflowStateMetadata  # noqa: Y015
+
+@_typing.final
+class BackendWorkflowOrderingMetadata(_message.Message):
+    """BackendWorkflowOrderingMetadata tracks a keyed instance in its ordering
+    key's queue.
+    """
+
+    DESCRIPTOR: _descriptor.Descriptor
+
+    CREATEEXECUTIONID_FIELD_NUMBER: _builtins.int
+    RELEASED_FIELD_NUMBER: _builtins.int
+    DONE_FIELD_NUMBER: _builtins.int
+    createExecutionId: _builtins.str
+    """createExecutionId is the executionId of the ExecutionStartedEvent the
+    instance was created with. It identifies the instance in the queue, and
+    is kept across ContinueAsNew, which gives each generation a new
+    executionId.
+    """
+    released: _builtins.bool
+    """released is set once the ordering key let the instance run."""
+    done: _builtins.bool
+    """done is set once the ordering key acknowledged that the completed
+    instance no longer holds it.
+    """
+    def __init__(
+        self,
+        *,
+        createExecutionId: _builtins.str = ...,
+        released: _builtins.bool | None = ...,
+        done: _builtins.bool | None = ...,
+    ) -> None: ...
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_done", b"_done", "_released", b"_released", "done", b"done", "released", b"released"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_done", b"_done", "_released", b"_released", "createExecutionId", b"createExecutionId", "done", b"done", "released", b"released"]  # noqa: Y015
+    def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
+    _WhichOneofReturnType__done: _TypeAlias = _typing.Literal["done"]  # noqa: Y015
+    _WhichOneofArgType__done: _TypeAlias = _typing.Literal["_done", b"_done"]  # noqa: Y015
+    _WhichOneofReturnType__released: _TypeAlias = _typing.Literal["released"]  # noqa: Y015
+    _WhichOneofArgType__released: _TypeAlias = _typing.Literal["_released", b"_released"]  # noqa: Y015
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__done) -> _WhichOneofReturnType__done | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__released) -> _WhichOneofReturnType__released | None: ...
+
+Global___BackendWorkflowOrderingMetadata: _TypeAlias = BackendWorkflowOrderingMetadata  # noqa: Y015
 
 @_typing.final
 class SigningCertificate(_message.Message):
