@@ -157,6 +157,8 @@ class DaprWorkflowClient:
             Requires a Dapr runtime with cross-app workflow support; older runtimes
             ignore app_id and apply the operation to the local app.
             ordering: The optional ordering of the workflow. See WorkflowOrdering.
+            Requires a Dapr runtime with workflow ordering support (1.20 or later); older
+            runtimes ignore ordering and start the workflow right away.
 
         Returns:
             The ID of the scheduled workflow instance.
