@@ -41,6 +41,9 @@ HEADER_VALUE = 'from-interceptor'
 START_INSTANCE_METHOD = '/TaskHubSidecarService/StartInstance'
 RAISE_EVENT_METHOD = '/TaskHubSidecarService/RaiseEvent'
 API_TIMEOUT_SECONDS = 30.0
+# gRPC rounds the deadline up when it encodes it on the wire, so the sidecar can see slightly
+# more than the client's timeout (about 0.1s in CI). Without a deadline it would see far more.
+DEADLINE_TOLERANCE_SECONDS = 1.0
 
 
 class _CallDetails(
@@ -158,9 +161,10 @@ class _SidecarTestMixin:
         self.assertEqual(  # type: ignore[attr-defined]
             {'StartInstance': HEADER_VALUE, 'RaiseEvent': HEADER_VALUE}, sidecar.headers
         )
+        max_time_remaining = API_TIMEOUT_SECONDS + DEADLINE_TOLERANCE_SECONDS
         for method, time_remaining in sidecar.time_remaining.items():
             self.assertIsNotNone(time_remaining, method)  # type: ignore[attr-defined]
-            self.assertLessEqual(time_remaining, API_TIMEOUT_SECONDS, method)  # type: ignore[attr-defined]
+            self.assertLessEqual(time_remaining, max_time_remaining, method)  # type: ignore[attr-defined]
 
 
 @mock.patch.object(settings, 'DAPR_API_TOKEN', None)
