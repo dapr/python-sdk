@@ -2125,18 +2125,16 @@ class _OrchestrationExecutor:
 
         ctx = _RuntimeOrchestrationContext(instance_id)
         ctx.set_propagated_history(propagated_history)
+        recorded_by_event_id: dict[int, str] = {}
         for old_event in old_events:
             if not old_event.HasField('detachedWorkflowInstanceCreated'):
                 continue
             # A repeated event ID is a duplicate left by a worker that sent the spawn twice.
             # Only the first one stands for a call.
-            if any(event_id == old_event.eventId for event_id, _ in ctx._recorded_detached):
-                continue
-            ctx._recorded_detached.append(
-                (old_event.eventId, old_event.detachedWorkflowInstanceCreated.instanceId)
-            )
+            detached_instance_id = old_event.detachedWorkflowInstanceCreated.instanceId
+            recorded_by_event_id.setdefault(old_event.eventId, detached_instance_id)
         # A retried partial dispatch records an earlier spawn after a later one.
-        ctx._recorded_detached.sort(key=lambda recorded: recorded[0])
+        ctx._recorded_detached = sorted(recorded_by_event_id.items())
         try:
             # Rebuild local state by replaying old history into the orchestrator function
             self._logger.debug(
