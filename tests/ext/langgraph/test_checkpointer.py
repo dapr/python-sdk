@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import asyncio
 import base64
 import json
 import unittest
@@ -212,6 +213,30 @@ class DaprCheckpointerAsyncTest(unittest.IsolatedAsyncioTestCase):
         await cp.aget_tuple(self.config)
 
         self.mock_async_client_cls.assert_called_once_with()
+
+    def test_async_client_is_rebuilt_when_the_event_loop_changes(self):
+        self.mock_async_client.get_state.return_value.data = None
+        cp = DaprCheckpointer(self.store, self.prefix)
+
+        asyncio.run(cp.aget_tuple(self.config))
+        asyncio.run(cp.aget_tuple(self.config))
+
+        self.assertEqual(self.mock_async_client_cls.call_count, 2)
+
+    async def test_aclose_closes_the_async_client_and_allows_reuse(self):
+        self.mock_async_client.get_state.return_value.data = None
+        self.mock_async_client.close = mock.AsyncMock()
+        cp = DaprCheckpointer(self.store, self.prefix)
+
+        await cp.aclose()  # nothing created yet, nothing to close
+        self.mock_async_client.close.assert_not_called()
+
+        await cp.aget_tuple(self.config)
+        await cp.aclose()
+        self.mock_async_client.close.assert_awaited_once()
+
+        await cp.aget_tuple(self.config)
+        self.assertEqual(self.mock_async_client_cls.call_count, 2)
 
     async def test_aget_tuple_returns_checkpoint(self):
         wrapper = {

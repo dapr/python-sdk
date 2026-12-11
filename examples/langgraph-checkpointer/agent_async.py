@@ -58,7 +58,7 @@ react_graph_memory = builder.compile(checkpointer=memory)
 
 
 async def main():
-    config = {'configurable': {'thread_id': '1'}}
+    config = {'configurable': {'thread_id': 'async-1'}}
 
     messages = [HumanMessage(content='Add 3 and 4.')]
     messages = await react_graph_memory.ainvoke({'messages': messages}, config)

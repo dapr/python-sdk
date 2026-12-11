@@ -82,7 +82,7 @@ sleep: 15
 
 ```bash
 # 2. Run the async LangGraph agent
-dapr run --app-id langgraph-checkpointer-async --app-port 5001 --dapr-grpc-port 5002 --resources-path ./components -- python3 agent_async.py
+dapr run --app-id langgraph-checkpointer-async --app-port 5003 --dapr-grpc-port 5004 --resources-path ./components -- python3 agent_async.py
 ```
 
 <!-- END_STEP -->
@@ -93,5 +93,6 @@ Either press CTRL + C to quit the app or run the following command in a new term
 
 ```bash
 dapr stop --app-id langgraph-checkpointer
+dapr stop --app-id langgraph-checkpointer-async
 ```
 

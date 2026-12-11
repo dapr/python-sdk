@@ -11,6 +11,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import asyncio
 import base64
 import json
 import time
@@ -50,6 +51,7 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         self.serde = JsonPlusSerializer()
         self.client = DaprClient()
         self._async_client: Optional[DaprClientAsync] = None
+        self._async_client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._key_cache: Dict[str, str] = {}
 
     # helper: construct Dapr key for a thread
@@ -73,9 +75,19 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         It is created lazily so that its gRPC channel is bound to the event loop that makes the
         first async call, rather than to whichever loop (if any) exists in `__init__`.
         """
-        if self._async_client is None:
+        loop = asyncio.get_running_loop()
+        if self._async_client is None or self._async_client_loop is not loop:
+            # The grpc.aio channel is bound to the loop that made the first call, so a client
+            # created on an earlier (possibly closed) loop cannot be reused on this one.
             self._async_client = DaprClientAsync()
+            self._async_client_loop = loop
         return self._async_client
+
+    async def aclose(self) -> None:
+        """Closes the async Dapr client, if one was created."""
+        client, self._async_client, self._async_client_loop = self._async_client, None, None
+        if client is not None:
+            await client.close()
 
     def put(
         self,
