@@ -963,5 +963,13 @@ class WorkflowRuntimeChannelOptionsTest(unittest.TestCase):
             self.assertIsNone(channel_options)
 
 
+class WorkflowRuntimeClientInterceptorAliasTest(unittest.TestCase):
+    def test_reuses_shared_client_interceptor_alias(self):
+        from dapr.ext.workflow import workflow_runtime
+        from dapr.ext.workflow._durabletask.internal import shared
+
+        self.assertIs(workflow_runtime.ClientInterceptor, shared.ClientInterceptor)
+
+
 if __name__ == '__main__':
     unittest.main()
