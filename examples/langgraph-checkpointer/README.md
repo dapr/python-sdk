@@ -56,6 +56,37 @@ dapr run --app-id langgraph-checkpointer --app-port 5001 --dapr-grpc-port 5002 -
 
 <!-- END_STEP -->
 
+## Run the async example
+
+`DaprCheckpointer` also implements LangGraph's async checkpointer methods (`aput`, `aput_writes`,
+`alist` and `aget_tuple`) on top of the async Dapr client, so it works with `ainvoke` and
+`astream`. `agent_async.py` is the same agent as above, run with `await graph.ainvoke(...)`:
+
+<!-- STEP
+name: Run async agent
+expected_stdout_lines:
+  - 'Add 3 and 4.'
+  - '    a: 3'
+  - '    b: 4'
+  - '7'
+  - '  Args:'
+  - '    a: 7'
+  - '    b: 2'
+  - '14'
+
+output_match_mode: substring
+background: true
+match_order: none
+sleep: 15
+-->
+
+```bash
+# 2. Run the async LangGraph agent
+dapr run --app-id langgraph-checkpointer-async --app-port 5001 --dapr-grpc-port 5002 --resources-path ./components -- python3 agent_async.py
+```
+
+<!-- END_STEP -->
+
 ## Cleanup
 
 Either press CTRL + C to quit the app or run the following command in a new terminal to stop the app:

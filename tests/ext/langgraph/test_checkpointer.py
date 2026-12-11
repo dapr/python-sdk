@@ -7,7 +7,10 @@ from datetime import datetime
 from unittest import mock
 
 import msgpack
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import Checkpoint
+from langgraph.graph import START, MessagesState, StateGraph
+from ulid import ULID
 
 from dapr.ext.langgraph.dapr_checkpointer import DaprCheckpointer
 
@@ -170,6 +173,192 @@ class DaprCheckpointerTest(unittest.TestCase):
             key=DaprCheckpointer.REGISTRY_KEY,
             value=json.dumps([]),
         )
+
+
+class DaprCheckpointerAsyncTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = 'statestore'
+        self.prefix = 'lg'
+        self.config = {'configurable': {'thread_id': 't1'}}
+
+        self.checkpoint = Checkpoint(
+            v=1,
+            id=str(ULID()),
+            ts=datetime.now().timestamp(),
+            channel_values={'a': 1},
+            channel_versions={},
+            versions_seen={},
+        )
+
+        sync_patcher = mock.patch('dapr.ext.langgraph.dapr_checkpointer.DaprClient')
+        async_patcher = mock.patch('dapr.ext.langgraph.dapr_checkpointer.DaprClientAsync')
+        self.mock_client_cls = sync_patcher.start()
+        self.mock_async_client_cls = async_patcher.start()
+        self.addCleanup(sync_patcher.stop)
+        self.addCleanup(async_patcher.stop)
+
+        self.mock_client = self.mock_client_cls.return_value
+        self.mock_async_client = self.mock_async_client_cls.return_value
+        self.mock_async_client.get_state = mock.AsyncMock()
+        self.mock_async_client.save_state = mock.AsyncMock()
+
+    async def test_async_client_is_created_lazily_and_reused(self):
+        self.mock_async_client.get_state.return_value.data = None
+
+        cp = DaprCheckpointer(self.store, self.prefix)
+        self.mock_async_client_cls.assert_not_called()
+
+        await cp.aget_tuple(self.config)
+        await cp.aget_tuple(self.config)
+
+        self.mock_async_client_cls.assert_called_once_with()
+
+    async def test_aget_tuple_returns_checkpoint(self):
+        wrapper = {
+            'checkpoint': {
+                'v': self.checkpoint['v'],
+                'id': self.checkpoint['id'],
+                'ts': self.checkpoint['ts'],
+                'channel_values': self.checkpoint['channel_values'],
+                'channel_versions': self.checkpoint['channel_versions'],
+                'versions_seen': self.checkpoint['versions_seen'],
+            },
+            'metadata': {'step': 3},
+        }
+        self.mock_async_client.get_state.return_value.data = json.dumps(wrapper)
+
+        cp = DaprCheckpointer(self.store, self.prefix)
+        tup = await cp.aget_tuple(self.config)
+
+        assert tup is not None
+        assert tup.checkpoint['id'] == self.checkpoint['id']
+        assert tup.metadata['step'] == 3
+        self.mock_client.get_state.assert_not_called()
+
+    async def test_aget_tuple_reads_pointer_then_checkpoint_key(self):
+        pointer = b'checkpoint:t1::cp1'
+        wrapper = {'checkpoint': {'v': 1, 'id': 'cp1'}, 'metadata': {'step': 1}}
+        self.mock_async_client.get_state.side_effect = [
+            mock.Mock(data=pointer),
+            mock.Mock(data=json.dumps(wrapper)),
+        ]
+
+        cp = DaprCheckpointer(self.store, self.prefix)
+        await cp.aget_tuple(self.config)
+
+        keys = [call.kwargs['key'] for call in self.mock_async_client.get_state.await_args_list]
+        assert keys == ['checkpoint_latest:t1:__empty__', 'checkpoint:t1::cp1']
+
+    async def test_aget_tuple_none_when_missing(self):
+        self.mock_async_client.get_state.return_value.data = None
+
+        cp = DaprCheckpointer(self.store, self.prefix)
+        assert await cp.aget_tuple(self.config) is None
+
+    async def test_aput_saves_checkpoint_and_pointer(self):
+        cp = DaprCheckpointer(self.store, self.prefix)
+        next_config = await cp.aput(self.config, self.checkpoint, {'step': 10}, {})
+
+        checkpoint_key = f'checkpoint:t1::{self.checkpoint["id"]}'
+        assert next_config['configurable']['checkpoint_id'] == self.checkpoint['id']
+
+        first_call, second_call = self.mock_async_client.save_state.await_args_list
+        assert first_call.kwargs['store_name'] == 'statestore'
+        assert first_call.kwargs['key'] == checkpoint_key
+        assert second_call.kwargs['key'] == 'checkpoint_latest:t1:__empty__'
+        assert second_call.kwargs['value'] == checkpoint_key
+        self.mock_client.save_state.assert_not_called()
+
+    async def test_aput_matches_put(self):
+        cp = DaprCheckpointer(self.store, self.prefix)
+
+        next_config_sync = cp.put(self.config, self.checkpoint, {'step': 10}, {})
+        next_config_async = await cp.aput(self.config, self.checkpoint, {'step': 10}, {})
+
+        assert next_config_async == next_config_sync
+        assert (
+            self.mock_async_client.save_state.await_args_list
+            == self.mock_client.save_state.call_args_list
+        )
+
+    async def test_aput_writes_saves_write_objects(self):
+        cp = DaprCheckpointer(self.store, self.prefix)
+        await cp.aput_writes(self.config, writes=[('a', 99)], task_id='task1')
+
+        first_call = self.mock_async_client.save_state.await_args_list[0]
+        saved = json.loads(first_call.kwargs['value'])
+        assert msgpack.unpackb(base64.b64decode(saved['blob'])) == 99
+        assert saved['task_id'] == 'task1'
+        self.mock_client.save_state.assert_not_called()
+
+    async def test_aput_writes_matches_put_writes(self):
+        cp = DaprCheckpointer(self.store, self.prefix)
+        writes = [('a', 99), ('b', 'text')]
+
+        cp.put_writes(self.config, writes=writes, task_id='task1')
+        await cp.aput_writes(self.config, writes=writes, task_id='task1')
+
+        assert (
+            self.mock_async_client.save_state.await_args_list
+            == self.mock_client.save_state.call_args_list
+        )
+
+    async def test_alist_yields_all_checkpoints(self):
+        registry = ['lg:t1']
+        cp_wrapper = {
+            'checkpoint': {
+                'v': 1,
+                'id': 'cp1',
+                'ts': 1000,
+                'channel_values': {'x': 1},
+                'channel_versions': {},
+                'versions_seen': {},
+            },
+            'metadata': {'step': 5},
+        }
+        self.mock_async_client.get_state.side_effect = [
+            mock.Mock(data=json.dumps(registry)),
+            mock.Mock(data=json.dumps(cp_wrapper)),
+        ]
+
+        cp = DaprCheckpointer(self.store, self.prefix)
+        lst = [tup async for tup in cp.alist(self.config, limit=10)]
+
+        assert len(lst) == 1
+        assert lst[0].checkpoint['id'] == 'cp1'
+        assert lst[0].metadata['step'] == 5
+
+    async def test_alist_empty_when_registry_missing(self):
+        self.mock_async_client.get_state.return_value.data = None
+
+        cp = DaprCheckpointer(self.store, self.prefix)
+        assert [tup async for tup in cp.alist(self.config)] == []
+
+    async def test_ainvoke_persists_checkpoints_through_async_client(self):
+        state_store: dict = {}
+
+        async def get_state(store_name, key, **kwargs):
+            return mock.Mock(data=state_store.get(key, b''))
+
+        async def save_state(store_name, key, value, **kwargs):
+            state_store[key] = value.encode() if isinstance(value, str) else value
+
+        self.mock_async_client.get_state.side_effect = get_state
+        self.mock_async_client.save_state.side_effect = save_state
+
+        def respond(state: MessagesState):
+            return {'messages': [AIMessage(content='hello')]}
+
+        builder = StateGraph(MessagesState)
+        builder.add_node('respond', respond)
+        builder.add_edge(START, 'respond')
+        graph = builder.compile(checkpointer=DaprCheckpointer(self.store, self.prefix))
+
+        result = await graph.ainvoke({'messages': [HumanMessage(content='hi')]}, self.config)
+
+        assert [message.content for message in result['messages']] == ['hi', 'hello']
+        assert 'checkpoint_latest:t1:__empty__' in state_store
+        self.mock_client.save_state.assert_not_called()
 
 
 if __name__ == '__main__':
