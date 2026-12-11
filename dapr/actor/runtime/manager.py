@@ -186,9 +186,11 @@ class ActorManager:
             await actor._on_post_actor_method_internal(
                 method_context, partial(self._ensure_still_registered, actor_id, actor)
             )
-        except DaprInternalError as ex:
+        except BaseException as ex:
+            # Not just Exception: CancelledError and KeyboardInterrupt are BaseException, and
+            # an invocation cut short by one must not leave uncommitted state behind.
             await actor._on_invoke_failed_internal(ex)
-            raise ex
+            raise
         finally:
             if reentrancy_ctx is not None:
                 actor._state_manager.set_state_context(None)

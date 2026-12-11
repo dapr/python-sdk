@@ -23,12 +23,14 @@ from unittest import mock
 
 from dapr.actor.actor_interface import ActorInterface, actormethod
 from dapr.actor.id import ActorId
+from dapr.actor.runtime._method_context import ActorMethodContext
 from dapr.actor.runtime._type_information import ActorTypeInformation
 from dapr.actor.runtime.actor import Actor
 from dapr.actor.runtime.context import ActorRuntimeContext
 from dapr.actor.runtime.manager import ActorManager
 from dapr.actor.runtime.remindable import Remindable
 from dapr.clients.exceptions import DaprInternalError
+from dapr.common.reentrancy_context import reentrancy_ctx
 from dapr.serializers import DefaultJSONSerializer
 from tests.actor.fake_actor_classes import (
     FakeMultiInterfacesActor,
@@ -569,6 +571,202 @@ class ActorManagerReplacedSaveTests(unittest.TestCase):
         _run(scenario())
 
         self.assertEqual(['x'], self._stored_items())
+
+
+class FailingAppendActorInterface(ActorInterface):
+    @actormethod(name='AppendAndFail')
+    async def append_and_fail(self, item: str) -> None: ...
+
+    @actormethod(name='AppendAndBlock')
+    async def append_and_block(self, item: str) -> None: ...
+
+    @actormethod(name='AppendSaveAndFail')
+    async def append_save_and_fail(self, item: str) -> None: ...
+
+    @actormethod(name='ReadItems')
+    async def read_items(self) -> object: ...
+
+
+class FailingAppendActor(AppendActor, FailingAppendActorInterface, Remindable):
+    failure: BaseException = RuntimeError('append failed')
+    block_started: Optional[asyncio.Event] = None
+    block_release: Optional[asyncio.Event] = None
+
+    async def append_and_fail(self, item: str) -> None:
+        await self.append(item)
+        raise self.failure
+
+    async def append_and_block(self, item: str) -> None:
+        await self.append(item)
+        block_started, block_release = self.block_started, self.block_release
+        if block_started is None or block_release is None:
+            return
+        block_started.set()
+        await block_release.wait()
+
+    async def append_save_and_fail(self, item: str) -> None:
+        await self.append(item)
+        await self._state_manager.save_state()
+        raise self.failure
+
+    async def read_items(self) -> object:
+        items_found, items = await self._state_manager.try_get_state('items')
+        return items if items_found else []
+
+    async def receive_reminder(
+        self,
+        name: str,
+        state: bytes,
+        due_time: timedelta,
+        period: timedelta,
+        ttl: Optional[timedelta],
+    ) -> None:
+        await super().receive_reminder(name, state, due_time, period, ttl)
+        raise self.failure
+
+
+class FailingPostHookActor(FailingAppendActor):
+    async def _on_post_actor_method(self, method_context: ActorMethodContext) -> None:
+        raise RuntimeError('post hook failed')
+
+
+class ActorManagerFailedInvokeResetTests(unittest.TestCase):
+    def setUp(self):
+        self._serializer = DefaultJSONSerializer()
+        self._manager = self._manager_for(FailingAppendActor)
+        self._actor_id = ActorId('failed')
+
+    def _manager_for(self, actor_class: type) -> ActorManager:
+        self._client = StoreBackedActorClient()
+        type_info = ActorTypeInformation.create(actor_class)
+        ctx = ActorRuntimeContext(type_info, self._serializer, self._serializer, self._client)
+        return ActorManager(ctx)
+
+    def _activate(self, failure: Optional[BaseException] = None) -> FailingAppendActor:
+        actor: FailingAppendActor = _run(self._manager.activate_actor(self._actor_id))
+        if failure is not None:
+            actor.failure = failure
+        return actor
+
+    def _dispatch(self, method_name: str, item: str = '') -> bytes:
+        body = self._serializer.serialize(item)
+        return _run(self._manager.dispatch(self._actor_id, method_name, body))
+
+    def _append(self, item: str) -> None:
+        self._dispatch('Append', item)
+
+    def _read_items(self) -> object:
+        return self._serializer.deserialize(self._dispatch('ReadItems'))
+
+    def _stored_items(self) -> object:
+        return json.loads(self._client.store['items'])
+
+    def _assert_uncommitted_state_is_reset(self, failure: BaseException) -> None:
+        self._activate(failure)
+        self._append('x')
+
+        with self.assertRaises(type(failure)):
+            self._dispatch('AppendAndFail', 'a')
+
+        self.assertEqual(['x'], self._read_items())
+        self._append('b')
+        self.assertEqual(['x', 'b'], self._stored_items())
+
+    def test_runtime_error_does_not_leak_uncommitted_state(self):
+        self._assert_uncommitted_state_is_reset(RuntimeError('append failed'))
+
+    def test_value_error_does_not_leak_uncommitted_state(self):
+        self._assert_uncommitted_state_is_reset(ValueError('append failed'))
+
+    def test_failed_timer_does_not_leak_uncommitted_state(self):
+        self._activate()
+        self._append('x')
+        timer_body = self._serializer.serialize({'callback': 'failing_timer_callback', 'data': 'a'})
+
+        with self.assertRaises(RuntimeError):
+            _run(self._manager.fire_timer(self._actor_id, 't1', timer_body))
+
+        self._append('b')
+        self.assertEqual(['x', 'b'], self._stored_items())
+
+    def test_failed_reminder_does_not_leak_uncommitted_state(self):
+        self._activate()
+        self._append('x')
+
+        with self.assertRaises(RuntimeError):
+            _run(self._manager.fire_reminder(self._actor_id, 'a', REMINDER_BODY))
+
+        self._append('b')
+        self.assertEqual(['x', 'b'], self._stored_items())
+
+    def test_failed_post_hook_does_not_leak_uncommitted_state(self):
+        self._manager = self._manager_for(FailingPostHookActor)
+        actor = self._activate()
+
+        with self.assertRaises(RuntimeError):
+            self._append('a')
+
+        self.assertEqual({}, actor._state_manager._default_state_change_tracker)
+
+    def test_cancelled_invocation_does_not_leak_uncommitted_state(self):
+        actor = self._activate()
+        self._append('x')
+        body = self._serializer.serialize('a')
+
+        async def scenario() -> None:
+            actor.block_started = asyncio.Event()
+            actor.block_release = asyncio.Event()
+            blocked_task = asyncio.ensure_future(
+                self._manager.dispatch(self._actor_id, 'AppendAndBlock', body)
+            )
+            await asyncio.wait_for(actor.block_started.wait(), 5)
+            blocked_task.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await blocked_task
+
+        _run(scenario())
+
+        self._append('b')
+        self.assertEqual(['x', 'b'], self._stored_items())
+
+    def test_state_saved_before_failure_is_kept(self):
+        self._activate()
+        self._append('x')
+
+        with self.assertRaises(RuntimeError):
+            self._dispatch('AppendSaveAndFail', 'a')
+
+        self.assertEqual(['x', 'a'], self._read_items())
+        self.assertEqual(['x', 'a'], self._stored_items())
+
+    def test_failed_reentrant_call_keeps_outer_uncommitted_state(self):
+        actor = self._activate()
+        self._append('x')
+        outer_body = self._serializer.serialize('a')
+        nested_body = self._serializer.serialize('nested')
+
+        async def scenario() -> None:
+            actor.block_started = asyncio.Event()
+            actor.block_release = asyncio.Event()
+            outer_task = asyncio.ensure_future(
+                self._manager.dispatch(self._actor_id, 'AppendAndBlock', outer_body)
+            )
+            await asyncio.wait_for(actor.block_started.wait(), 5)
+
+            reentrancy_token = reentrancy_ctx.set('reentrancy-id')
+            try:
+                with self.assertRaises(RuntimeError):
+                    await self._manager.dispatch(self._actor_id, 'AppendAndFail', nested_body)
+            finally:
+                reentrancy_ctx.reset(reentrancy_token)
+
+            actor.block_release.set()
+            await asyncio.wait_for(outer_task, 5)
+
+        _run(scenario())
+
+        self.assertEqual(['x', 'a'], self._stored_items())
 
 
 class PostHookOverrideActor(AppendActor):
