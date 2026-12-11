@@ -18,11 +18,11 @@ limitations under the License.
 # documents) by exception type, via the RetryableError / NonRetryableError
 # split below, rather than through a Dapr Workflow RetryPolicy feature: the
 # public `dapr.ext.workflow.RetryPolicy` has no supported way to mark
-# individual exception types as non-retryable. The vendored durabletask engine
-# does have one (`NonRetryableError` / `RetryPolicy.non_retryable_error_types`),
-# but it is not re-exported from `dapr.ext.workflow`, and importing
-# `_durabletask` from outside the extension is unsupported (see
-# dapr/ext/workflow/AGENTS.md). So instead, pipeline activities catch these
+# individual exception types as non-retryable. The engine's own
+# `dapr.ext.workflow.NonRetryableError` is public, but raising it fails the
+# whole activity; this package keeps its own split on purpose so a
+# non-retryable document failure is recorded per document instead of failing
+# the activity. So instead, pipeline activities catch these
 # types directly: a RetryableError is re-raised so the activity's RetryPolicy
 # backs off and retries the whole activity; a NonRetryableError is caught
 # internally and converted into a failed DocumentOutcome, so the activity
