@@ -7,7 +7,7 @@ The LangGraph extension provides a Dapr-backed checkpoint saver for [LangGraph](
 ```
 dapr/ext/langgraph/
 ├── __init__.py                    # Exports: DaprCheckpointer
-├── dapr_checkpointer.py           # Main implementation (~420 lines)
+├── dapr_checkpointer.py           # Main implementation
 └── py.typed
 
 tests/ext/langgraph/
@@ -44,6 +44,12 @@ cp.put_writes(config, writes=[(channel, value)], task_id='task1')
 
 # Delete thread
 cp.delete_thread(config)
+
+# Async graphs (graph.ainvoke / graph.astream) use the async counterparts
+next_config = await cp.aput(config, checkpoint, metadata, new_versions)
+tuple = await cp.aget_tuple(config)
+await cp.aput_writes(config, writes=[(channel, value)], task_id='task1')
+all_checkpoints = [t async for t in cp.alist(config)]
 ```
 
 ### Key methods
@@ -57,6 +63,8 @@ cp.delete_thread(config)
 **`list(config)`** — Lists all checkpoints for a thread using a registry key (`dapr_checkpoint_registry`).
 
 **`delete_thread(config)`** — Deletes checkpoint data and removes it from the registry.
+
+**`aput`, `aput_writes`, `aget_tuple`, `alist`** — Async counterparts of `put`, `put_writes`, `get_tuple` and `list`, which LangGraph calls from `ainvoke` / `astream`. They use the async client (`dapr.aio.clients.DaprClient`), which is created lazily on the first async call so its gRPC channel is bound to the running event loop. The sync and async variants share the same `_prepare_*` / `_*_from_data` helpers, so they save and read exactly the same keys and payloads; only the I/O differs. `alist` accepts `filter`, `before` and `limit` for compatibility with LangGraph but, like `list`, does not apply them. There is no `adelete_thread` yet.
 
 ## Data storage schema
 
@@ -80,17 +88,19 @@ cp.delete_thread(config)
 uv run python -m unittest discover -v ./tests/ext/langgraph
 ```
 
-6 test cases using `@mock.patch('dapr.ext.langgraph.dapr_checkpointer.DaprClient')`:
+`DaprCheckpointerTest` has 6 test cases using `@mock.patch('dapr.ext.langgraph.dapr_checkpointer.DaprClient')`:
 - `test_get_tuple_returns_checkpoint` / `test_get_tuple_none_when_missing`
 - `test_put_saves_checkpoint_and_registry`
 - `test_put_writes_updates_channel_values`
 - `test_list_returns_all_checkpoints`
 - `test_delete_thread_removes_key_and_updates_registry`
 
+`DaprCheckpointerAsyncTest` (`unittest.IsolatedAsyncioTestCase`) patches both `DaprClient` and `DaprClientAsync` and covers the async methods, including parity checks against the sync ones and an `ainvoke` run of a small graph against an in-memory state store.
+
 ## Key details
 
 - **Serialization**: Uses `JsonPlusSerializer` from LangGraph for complex types, with msgpack for binary optimization and base64 for blob encoding.
 - **Message conversion**: Handles LangChain message types (`HumanMessage`, `AIMessage`, `ToolMessage`) during deserialization from msgpack `ExtType` objects.
-- **State store agnostic**: Works with any Dapr state store backend (Redis, Cosmos DB, PostgreSQL, etc.) — all state operations go through `DaprClient.save_state()` / `get_state()` / `delete_state()`.
+- **State store agnostic**: Works with any Dapr state store backend (Redis, Cosmos DB, PostgreSQL, etc.) — all state operations go through `DaprClient.save_state()` / `get_state()` / `delete_state()` (or their `await`-able equivalents on the async client for the `a*` methods).
 - **Thread isolation**: Each workflow thread is namespaced by `thread_id` in all keys.
 - **Numeric string conversion**: `_decode_bytes` converts numeric strings to `int` for LangGraph `channel_version` comparisons.
