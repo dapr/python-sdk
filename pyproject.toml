@@ -44,6 +44,11 @@ langgraph = [
     "python-ulid>=3.0.0,<5.0.0",
     "msgpack>=1.0,<2.0",
 ]
+# google-adk requires Python 3.11+, while this SDK still supports 3.10, so the
+# extra installs nothing on 3.10 and dapr.ext.adk raises a clear ImportError there.
+adk = [
+    "google-adk>=2.14,<3.0; python_version >= '3.11'",
+]
 strands = [
     "strands-agents>=1.30.0,<2.0.0",
     "python-ulid>=3.0.0,<5.0.0",
@@ -104,7 +109,7 @@ rag-azure-search = [
 # imports it lazily and raises a clear error if it's unavailable.
 databricks = []
 all = [
-    "dapr[fastapi,flask,grpc,langgraph,strands,workflow,databricks]",
+    "dapr[fastapi,flask,grpc,langgraph,strands,adk,workflow,databricks]",
     "dapr[rag,rag-langchain,rag-s3,rag-azure,rag-azure-search,rag-pgvector,rag-pinecone]",
     # rag-unstructured is deliberately NOT included here, unlike every other
     # rag-* extra above. unstructured[pdf] pulls in a full ML stack (PyTorch,
@@ -261,7 +266,7 @@ module = ["grpc.aio"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["langgraph.*", "langchain.*", "strands.*", "strands_agents.*"]
+module = ["langgraph.*", "langchain.*", "strands.*", "strands_agents.*", "google.adk", "google.adk.*"]
 ignore_missing_imports = true
 
 # dapr.ext.rag's optional adapters: some of these (boto3, langchain_core) are
