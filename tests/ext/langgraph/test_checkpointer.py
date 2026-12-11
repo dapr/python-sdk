@@ -32,6 +32,34 @@ class DaprCheckpointerTest(unittest.TestCase):
             versions_seen={},
         )
 
+    def test_empty_state_data_gives_no_checkpoint_tuple(self, mock_client_cls):
+        cp = DaprCheckpointer(self.store, self.prefix)
+
+        for empty in (b'', ''):
+            self.assertIsNone(cp._listed_checkpoint_tuple(self.config, empty))
+            self.assertIsNone(cp._checkpoint_tuple_from_data(self.config, empty))
+
+    def test_msgpack_state_data_is_decoded_to_a_checkpoint_tuple(self, mock_client_cls):
+        cp = DaprCheckpointer(self.store, self.prefix)
+        data = msgpack.packb(
+            {
+                b'checkpoint': {
+                    b'v': 1,
+                    b'id': b'cp1',
+                    b'ts': b'2026-01-01T00:00:00',
+                    b'channel_values': {b'messages': [], b'a': 1},
+                    b'channel_versions': {},
+                    b'versions_seen': {},
+                },
+                b'metadata': {b'step': b'3'},
+            }
+        )
+
+        result = cp._checkpoint_tuple_from_data(self.config, data)
+
+        self.assertEqual(result.checkpoint['id'], 'cp1')
+        self.assertEqual(result.metadata, {'step': '3'})
+
     def test_get_tuple_returns_checkpoint(self, mock_client_cls):
         mock_client = mock_client_cls.return_value
 
