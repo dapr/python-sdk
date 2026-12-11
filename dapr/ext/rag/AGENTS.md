@@ -201,11 +201,10 @@ Recovery relies on two independent mechanisms:
    chunk IDs computed by `fingerprints.compute_chunk_id`.
 
 **Retryable vs. non-retryable classification is hand-rolled, deliberately.** `dapr.ext.workflow`'s
-public `RetryPolicy` has no supported way to mark an exception type non-retryable (the vendored
-durabletask engine has one, `NonRetryableError`/`non_retryable_error_types`, but it isn't
-re-exported and importing `_durabletask` from outside the extension is unsupported -- see
-`dapr/ext/workflow/AGENTS.md`). So `errors.py` defines its own `RetryableError`/`NonRetryableError`
-split, and `pipeline.py::_activity_process_document` catches accordingly: a `RetryableError`
+public `RetryPolicy` has no supported way to mark an exception type non-retryable. The engine's
+`NonRetryableError` is public as `dapr.ext.workflow.NonRetryableError`, but raising it fails the
+whole activity, whereas a bad document should only fail that document. So `errors.py` keeps its own
+`RetryableError`/`NonRetryableError` split on purpose, and `pipeline.py::_activity_process_document` catches accordingly: a `RetryableError`
 re-raises (engaging the activity's `RetryPolicy`); a `NonRetryableError` is caught and turned into
 a `DocumentOutcome(status='failed', retryable=False)` so the activity returns normally instead of
 burning retry budget on a failure retrying can't fix.
