@@ -41,9 +41,11 @@ class PropagationScope(Enum):
     * ``LINEAGE`` — propagate the caller's events plus any ancestor events it
       received. Use for chain-of-custody verification, where downstream code
       needs visibility into the full lineage of upstream workflows.
-    * ``START_EVENT_ONLY`` - propagate only the caller's ExecutionStarted event
-      (its name, input, instance and tags). Use when the child needs to know
-      which run called it but not what that run has done.
+    * ``START_EVENT_ONLY`` — propagate only the caller's ``ExecutionStarted``
+      event: its name, input, instance and tags, without the events that
+      followed it or any ancestral history. Use it when the child needs to
+      know which run called it but not what that run has done. An engine that
+      predates this value sends ``OWN_HISTORY`` instead.
     """
 
     NONE = int(pb.HISTORY_PROPAGATION_SCOPE_NONE)
