@@ -17,7 +17,11 @@ It creates a client using `DaprClient`, uses a local store defined in
 
 ### Run the example
 
-1. This sample requires a private RSA key and a 256-bit symmetric (AES) key. We will generate them using OpenSSL:
+> RSA key wrapping (`RSA`/`RSA-OAEP-256`) is still supported, but it is a legacy option and is not post-quantum safe:
+> data wrapped with RSA and stored today could be decrypted later. Prefer `A256KW` with a symmetric key.
+
+1. This sample requires a 256-bit symmetric (AES) key, which Dapr uses to wrap the data encryption key with the
+   `A256KW` algorithm. We will generate it using OpenSSL:
 
 <!-- STEP
 name: Generate crypto
@@ -26,8 +30,6 @@ timeout_seconds: 20
 
 ```bash
 mkdir -p keys
-# Generate a private RSA key, 4096-bit keys
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out keys/rsa-private-key.pem
 # Generate a 256-bit key for AES
 openssl rand -out keys/symmetric-key-256 32
 ```
@@ -41,7 +43,7 @@ name: Run crypto example
 expected_stdout_lines:
   - 'Running gRPC client synchronous API'
   - 'Running encrypt/decrypt operation on string'
-  - 'Encrypted the message, got 856 bytes'
+  - 'Encrypted the message, got 226 bytes'
   - 'Decrypted the message, got 24 bytes'
   - 'The secret is "passw0rd"'
   - 'Running encrypt/decrypt operation on file'
@@ -65,7 +67,7 @@ name: Run async crypto example
 expected_stdout_lines:
   - 'Running gRPC client asynchronous API'
   - 'Running encrypt/decrypt operation on string'
-  - 'Encrypted the message, got 856 bytes'
+  - 'Encrypted the message, got 226 bytes'
   - 'Decrypted the message, got 24 bytes'
   - 'The secret is "passw0rd"'
   - 'Running encrypt/decrypt operation on file'
@@ -104,7 +106,7 @@ The output should be as follows:
 ```shell
 Running gRPC client synchronous API
 Running encrypt/decrypt operation on string
-Encrypted the message, got 856 bytes
+Encrypted the message, got 226 bytes
 Decrypted the message, got 24 bytes
 b'The secret is "passw0rd"'
 Running encrypt/decrypt operation on file
@@ -112,7 +114,7 @@ Wrote encrypted data to encrypted.out
 Wrote decrypted data to decrypted.out.jpg
 Running gRPC client asynchronous API
 Running encrypt/decrypt operation on string
-Encrypted the message, got 856 bytes
+Encrypted the message, got 226 bytes
 Decrypted the message, got 24 bytes
 b'The secret is "passw0rd"'
 Running encrypt/decrypt operation on file

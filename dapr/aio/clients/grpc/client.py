@@ -1500,8 +1500,8 @@ class DaprGrpcClientAsync:
             async with DaprClient() as d:
                 options = EncryptOptions(
                     component_name='crypto_component',
-                    key_name='crypto_key',
-                    key_wrap_algorithm='RSA',
+                    key_name='symmetric-key-256',
+                    key_wrap_algorithm='A256KW',
                 )
                 resp = await d.encrypt(
                     data='hello dapr',
