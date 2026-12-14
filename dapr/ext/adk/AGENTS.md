@@ -61,7 +61,7 @@ name cannot collide with the separator.
   and user state, then the index, and only then updates the in-memory session. A failure
   leaves the in-memory session unchanged.
 - Concurrency: every record is written with an ETag and `first-write` concurrency. Index and
-  state records are re-read and retried when another writer wins. The session record carries
+  state records are re-read and retried, with a short random pause, when another writer wins. The session record carries
   a `marker`, mirrored in `Session._storage_update_marker`; a mismatch raises `StaleSessionError`.
 
 ## Limits
@@ -74,6 +74,9 @@ name cannot collide with the separator.
 - The whole event log lives in one record, so each append rewrites it. Very long sessions are
   better served by a store with large value limits.
 - `append_events` is not overridden, so a batch is a sequence of single appends.
+- `delete_session` racing an `append_event` on the same session is not safe on every store.
+  Redis accepts a write that carries the ETag of a deleted key, so the session can come back.
+  SQLite rejects it.
 
 ## Testing
 

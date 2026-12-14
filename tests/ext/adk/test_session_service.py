@@ -23,15 +23,28 @@ from google.adk.errors.already_exists_error import AlreadyExistsError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
-from google.adk.sessions.base_session_service import GetSessionConfig
+from google.adk.sessions import _session_util
+from google.adk.sessions.base_session_service import BaseSessionService, GetSessionConfig
+from google.adk.sessions.session import Session
 from google.genai import types
 
+from dapr.clients.exceptions import DaprInternalError
 from dapr.ext.adk.dapr_session_service import DaprSessionService
 
 
-class _EtagMismatch(grpc.RpcError):
+class _RpcError(grpc.RpcError):
+    def __init__(self, status):
+        self._status = status
+
     def code(self):
-        return grpc.StatusCode.ABORTED
+        return self._status
+
+
+def _client_error(status):
+    """The error the async client raises: the gRPC error is only kept as its cause."""
+    error = DaprInternalError(status.name)
+    error.__cause__ = _RpcError(status)
+    return error
 
 
 class FakeDaprClient:
@@ -53,9 +66,9 @@ class FakeDaprClient:
         await asyncio.sleep(0)
         # first-write: an existing key can only be replaced by presenting its current ETag.
         if key in self.etags and etag != self.etags[key]:
-            raise _EtagMismatch()
+            raise _client_error(grpc.StatusCode.ABORTED)
         if key not in self.etags and etag is not None:
-            raise _EtagMismatch()
+            raise _client_error(grpc.StatusCode.ABORTED)
         self._counter += 1
         self.store[key] = value
         self.etags[key] = str(self._counter)
@@ -289,6 +302,59 @@ class DaprSessionServiceTest(unittest.IsolatedAsyncioTestCase):
             {'other': 1, 'second': 2},
         )
 
+    async def test_losing_create_raises_and_leaves_shared_state_alone(self):
+        results = await asyncio.gather(
+            *[
+                self.svc.create_session(
+                    app_name='app', user_id='u1', session_id='s1', state={f'user:from{i}': i}
+                )
+                for i in range(3)
+            ],
+            return_exceptions=True,
+        )
+        errors = [r for r in results if isinstance(r, Exception)]
+        self.assertEqual([type(e) for e in errors], [AlreadyExistsError] * 2)
+        self.assertEqual(len(json.loads(self.client.store['t:state:user:app:u1'])), 1)
+
+    async def test_concurrent_appends_on_one_session_raise_stale(self):
+        await self.svc.create_session(app_name='app', user_id='u1', session_id='s1')
+        ids = {'app_name': 'app', 'user_id': 'u1', 'session_id': 's1'}
+        one = await self.svc.get_session(**ids)
+        two = await self.svc.get_session(**ids)
+
+        results = await asyncio.gather(
+            self.svc.append_event(one, _event()),
+            self.svc.append_event(two, _event()),
+            return_exceptions=True,
+        )
+
+        self.assertEqual(sum(isinstance(r, StaleSessionError) for r in results), 1)
+        self.assertEqual(len((await self.svc.get_session(**ids)).events), 1)
+
+    async def test_other_write_errors_are_not_treated_as_conflicts(self):
+        async def unavailable(*args, **kwargs):
+            raise _client_error(grpc.StatusCode.UNAVAILABLE)
+
+        self.client.save_state = unavailable
+        with self.assertRaises(DaprInternalError):
+            await self.svc.create_session(app_name='app', user_id='u1', session_id='s1')
+
+    async def test_shared_record_survives_many_conflicts(self):
+        original = self.client.save_state
+        conflicts = {'left': 15}
+
+        async def busy(store_name, key, value, etag=None, options=None, **kw):
+            if key == 't:state:app:app' and conflicts['left']:
+                conflicts['left'] -= 1
+                raise _client_error(grpc.StatusCode.ABORTED)
+            return await original(store_name, key, value, etag=etag, options=options, **kw)
+
+        self.client.save_state = busy
+        await self.svc.create_session(
+            app_name='app', user_id='u1', session_id='s1', state={'app:a': 1}
+        )
+        self.assertEqual(json.loads(self.client.store['t:state:app:app']), {'a': 1})
+
     async def test_client_is_created_lazily_and_closed(self):
         svc = DaprSessionService('statestore')
         self.assertIsNone(svc._client)
@@ -296,6 +362,17 @@ class DaprSessionServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIs(svc._get_client(), client)
         await svc.close()
         self.assertIsNone(svc._client)
+
+
+class AdkPrivateNamesTest(unittest.TestCase):
+    """Fails when an ADK release renames something private the service relies on."""
+
+    def test_private_names_exist(self):
+        self.assertTrue(callable(_session_util.extract_state_delta))
+        self.assertTrue(issubclass(StaleSessionError, Exception))
+        self.assertIn('_storage_update_marker', Session.__private_attributes__)
+        for name in ('_apply_temp_state', '_trim_temp_delta_state', '_commit_event_to_session'):
+            self.assertTrue(callable(getattr(BaseSessionService, name, None)), name)
 
 
 if __name__ == '__main__':

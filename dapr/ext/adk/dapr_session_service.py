@@ -11,7 +11,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import asyncio
 import json
+import random
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
@@ -34,6 +36,7 @@ from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
 from dapr.aio.clients import DaprClient
+from dapr.clients.exceptions import DaprInternalError
 from dapr.clients.grpc._state import Concurrency, StateOptions
 
 _STALE_SESSION_ERROR_MESSAGE = (
@@ -43,7 +46,7 @@ _STALE_SESSION_ERROR_MESSAGE = (
 
 # How many times a read-modify-write on a shared record is retried after losing
 # an ETag race before giving up.
-_MAX_ETAG_RETRIES = 10
+_MAX_ETAG_RETRIES = 20
 
 
 class DaprSessionService(BaseSessionService):
@@ -70,6 +73,10 @@ class DaprSessionService(BaseSessionService):
         user scoped state (``user:`` keys)
 
     ``temp:`` state is never stored.
+
+    Deleting a session while an event is being appended to it is not safe on every
+    store. Redis accepts a write that carries the ETag of a deleted key, so the
+    session can come back. Stop appending to a session before deleting it.
     """
 
     def __init__(
@@ -142,8 +149,10 @@ class DaprSessionService(BaseSessionService):
                 etag=etag or None,
                 options=StateOptions(concurrency=Concurrency.first_write),
             )
-        except grpc.RpcError as exc:
-            if exc.code() == grpc.StatusCode.ABORTED:
+        except DaprInternalError as exc:
+            # The async client wraps the gRPC error, so the status code is on the cause.
+            cause = exc.__cause__
+            if isinstance(cause, grpc.RpcError) and cause.code() == grpc.StatusCode.ABORTED:
                 return False
             raise
         return True
@@ -152,13 +161,15 @@ class DaprSessionService(BaseSessionService):
         self, key: str, mutate: Callable[[Any], Any], default: Callable[[], Any]
     ) -> None:
         """Read-modify-write of a shared record, retried when another writer wins."""
-        for _ in range(_MAX_ETAG_RETRIES):
+        for attempt in range(_MAX_ETAG_RETRIES):
             value, etag = await self._read(key)
             if value is None:
                 value = default()
             value = mutate(value)
             if await self._write(key, value, etag):
                 return
+            # Random, growing pause so competing writers do not collide again in step.
+            await asyncio.sleep(random.uniform(0, min(0.005 * (attempt + 1), 0.05)))
         raise RuntimeError(f'Gave up updating {key!r} after {_MAX_ETAG_RETRIES} concurrent writes.')
 
     async def _merge_scoped_state(self, app_name: str, user_id: str, session: Session) -> None:
@@ -222,8 +233,6 @@ class DaprSessionService(BaseSessionService):
             raise AlreadyExistsError(f'Session with id {session_id} already exists.')
 
         deltas = _session_util.extract_state_delta(state or {})
-        await self._save_scoped_state(app_name, user_id, deltas)
-
         record = {
             'id': session_id,
             'app_name': app_name,
@@ -236,6 +245,8 @@ class DaprSessionService(BaseSessionService):
         if not await self._write(key, record):
             raise AlreadyExistsError(f'Session with id {session_id} already exists.')
 
+        # Only after the id is claimed, so a losing create leaves shared state alone.
+        await self._save_scoped_state(app_name, user_id, deltas)
         await self._update(
             self._user_index_key(app_name, user_id),
             lambda idx: {**idx, session_id: record['last_update_time']},
