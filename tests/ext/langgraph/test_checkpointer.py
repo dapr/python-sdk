@@ -734,6 +734,18 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         assert [t.config async for t in self.cp.alist(self.config)] == [mine]
         assert [t async for t in self.cp.alist(None)] == []
 
+    async def test_registry_entries_of_a_subgraph_namespace_are_not_listed(self):
+        nested = await self.saved_config(
+            {'configurable': {'thread_id': 't1', 'checkpoint_ns': 'child:1'}}
+        )
+        mine = await self.saved_config()
+        root_of_nested = {'configurable': {'thread_id': 't1', 'checkpoint_ns': 'child'}}
+        key = f'checkpoint:t1:child:1:{nested["configurable"]["checkpoint_id"]}'
+        self.state['dapr_checkpoint_registry'] = json.dumps([key]).encode()
+
+        assert [t async for t in self.cp.alist(root_of_nested)] == []
+        assert [t.config async for t in self.cp.alist(self.config)] == [mine]
+
     async def test_thread_ids_with_colons_do_not_share_an_index(self):
         await self.saved_config({'configurable': {'thread_id': 'a', 'checkpoint_ns': 'b:c'}})
 

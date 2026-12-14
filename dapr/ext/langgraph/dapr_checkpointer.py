@@ -64,8 +64,8 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
     The state operations of one call are separate requests, not a transaction. They are ordered
     so that a failure leaves the previous checkpoint readable, and repeating the call repairs it.
     The checkpoint index and the pending writes are updated by read-modify-write, guarded by the
-    state store's etags so that writers in other processes are not overwritten. A state store
-    without etag support keeps the last write.
+    state store's etags so that writers in other processes are not overwritten. This protection
+    needs a state store that supports etags.
 
     The index holds every checkpoint id of a thread in one value, so it grows with the thread and
     is rewritten by each `put`. Mind the value size limit of the state store for long threads.
@@ -382,7 +382,11 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         before: Optional[RunnableConfig] = None,
         limit: Optional[int] = None,
     ) -> List[CheckpointTuple]:
-        """Lists the checkpoints of the thread in `config`, newest first."""
+        """Lists the checkpoints of the thread in `config`, newest first.
+
+        Listing across threads is not supported: without a `thread_id`, including when `config`
+        is None, the result is empty.
+        """
         checkpoints: List[CheckpointTuple] = []
         registry = self.client.get_state(store_name=self.store_name, key=self.REGISTRY_KEY)
         index_key = self._index_key(config)
