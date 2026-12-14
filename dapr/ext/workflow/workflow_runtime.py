@@ -16,9 +16,7 @@ limitations under the License.
 import inspect
 import time
 from functools import wraps
-from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar, Union
-
-import grpc
+from typing import Any, Awaitable, Callable, Optional, Sequence, TypeVar
 
 from dapr.clients import DaprInternalError
 from dapr.clients.grpc.interceptors import DaprClientTimeoutInterceptor
@@ -26,6 +24,7 @@ from dapr.clients.http.client import DAPR_API_TOKEN_HEADER
 from dapr.conf import settings
 from dapr.conf.helpers import GrpcEndpoint
 from dapr.ext.workflow._durabletask import task, worker
+from dapr.ext.workflow._durabletask.internal.shared import ClientInterceptor
 from dapr.ext.workflow._durabletask.internal.shared import is_async_callable as _is_async_callable
 from dapr.ext.workflow.dapr_workflow_context import DaprWorkflowContext
 from dapr.ext.workflow.logger import Logger, LoggerOptions
@@ -38,13 +37,6 @@ from . import _model_protocol
 T = TypeVar('T')
 TInput = TypeVar('TInput')
 TOutput = TypeVar('TOutput')
-
-ClientInterceptor = Union[
-    grpc.UnaryUnaryClientInterceptor,
-    grpc.UnaryStreamClientInterceptor,
-    grpc.StreamUnaryClientInterceptor,
-    grpc.StreamStreamClientInterceptor,
-]
 
 # Durabletask returns decoded JSON, so we type the input as ``object | None`` and let the
 # wrapper narrow it via the activity's declared model.

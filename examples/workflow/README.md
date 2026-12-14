@@ -580,6 +580,11 @@ It shows:
   forwards the caller's events only.
 - `propagation=PropagationScope.LINEAGE` on an activity call — forwards the
   caller's events *plus* anything the caller itself received from its parent.
+- `propagation=PropagationScope.START_EVENT_ONLY` on an activity call —
+  forwards only the caller's `ExecutionStarted` event (name, input, instance
+  and tags). Use it when the activity needs to know which run called it but
+  not what that run has done, without the cost of the run's whole history.
+  A sidecar that predates this scope sends `OWN_HISTORY` instead.
 - `PropagatedHistory.get_last_workflow_by_name(...)` and
   `WorkflowResult.get_last_activity_by_name(...)` on the receiving side.
 
