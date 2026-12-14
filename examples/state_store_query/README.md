@@ -37,7 +37,10 @@ Change directory to this folder:
 cd examples/state_store_query
 ```
 
-To run this example, start by importing the test data
+To run this example, start by importing the test data. The import must use the
+same app ID as the query app below (`queryexample`): Dapr prefixes state keys
+with the app ID, and the query API only returns the keys that belong to the
+calling app.
 
 <!-- STEP
 name: Import test data
@@ -46,7 +49,7 @@ timeout_seconds: 10
 
 ```bash
 # Import the example dataset
-dapr run --app-id demo --dapr-http-port 3500 --resources-path components -- curl -X POST -H "Content-Type: application/json" -d @dataset.json http://localhost:3500/v1.0/state/statestore
+dapr run --app-id queryexample --dapr-http-port 3500 --resources-path components -- curl -X POST -H "Content-Type: application/json" -d @dataset.json http://localhost:3500/v1.0/state/statestore
 ```
 <!-- END_STEP -->
 
