@@ -13,10 +13,16 @@
 """History propagation example.
 
 The parent workflow runs a couple of activities, then calls a child workflow
-with ``propagation=PropagationScope.OWN_HISTORY`` and an activity with
-``propagation=PropagationScope.LINEAGE``. The child workflow and the
-downstream activity read the parent's recorded history via
+with ``propagation=PropagationScope.OWN_HISTORY``, an activity with
+``propagation=PropagationScope.LINEAGE`` and another activity with
+``propagation=PropagationScope.START_EVENT_ONLY``. The child workflow and the
+downstream activities read the parent's recorded history via
 ``ctx.get_propagated_history()`` and inspect specific events by name.
+
+``START_EVENT_ONLY`` sends just the caller's ``ExecutionStarted`` event (name,
+input, instance and tags), so an activity can tell which run called it without
+receiving that run's whole history. A sidecar that predates this scope sends
+``OWN_HISTORY`` instead; the first event is ``ExecutionStarted`` either way.
 
 This requires a Dapr sidecar built with history propagation enabled
 (durabletask-go PR #85 and later). With an older sidecar, the propagation
@@ -64,6 +70,27 @@ def log_summary(ctx: wf.WorkflowActivityContext, _: None) -> str:
         flush=True,
     )
     return 'logged'
+
+
+@wfr.activity(name='identify_caller')
+def identify_caller(ctx: wf.WorkflowActivityContext, _: None) -> str:
+    """Activity that only needs to know which run called it."""
+    history = ctx.get_propagated_history()
+    if history is None:
+        print('*** identify_caller: no propagated history', flush=True)
+        return 'no-history'
+
+    start_events = [event for event in history.events if event.HasField('executionStarted')]
+    if not start_events:
+        print('*** identify_caller: propagated history has no start event', flush=True)
+        return 'no-start-event'
+
+    caller_start = start_events[-1].executionStarted
+    print(
+        f'*** identify_caller: called by {caller_start.name} with input {caller_start.input.value}',
+        flush=True,
+    )
+    return caller_start.workflowInstance.instanceId
 
 
 @wfr.workflow(name='process_payment')
@@ -116,6 +143,13 @@ def merchant_checkout(ctx: wf.DaprWorkflowContext, merchant_id: str):
         propagation=wf.PropagationScope.LINEAGE,
     )
     print(f'*** audit activity result: {audit}', flush=True)
+
+    caller_instance_id = yield ctx.call_activity(
+        identify_caller,
+        input=None,
+        propagation=wf.PropagationScope.START_EVENT_ONLY,
+    )
+    print(f'*** caller instance matches: {caller_instance_id == ctx.instance_id}', flush=True)
     return {'child': child_result, 'audit': audit}
 
 
