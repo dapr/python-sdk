@@ -18,6 +18,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any, Callable, Generator, Optional, TypeVar, Union
+from uuid import UUID
 
 from dapr.ext.workflow._durabletask import task
 from dapr.ext.workflow.propagation import PropagatedHistory, PropagationScope
@@ -91,6 +92,22 @@ class WorkflowContext(ABC):
         pass
 
     @abstractmethod
+    def new_guid(self) -> UUID:
+        """Create a new GUID that is safe for replay within a workflow.
+
+        The GUID is deterministically derived from the workflow instance ID,
+        the current replay-safe time, and a counter that increments on each
+        call, so calling this repeatedly returns different values within a
+        single execution while remaining stable across replays.
+
+        Returns
+        -------
+        uuid.UUID
+            A replay-safe, deterministically generated GUID.
+        """
+        pass
+
+    @abstractmethod
     def create_timer(self, fire_at: Union[datetime, timedelta]) -> task.Task:
         """Create a Timer Task to fire after at the specified deadline.
 
@@ -128,7 +145,8 @@ class WorkflowContext(ABC):
         propagation: PropagationScope | None
             Optional history propagation scope. ``OWN_HISTORY`` sends this
             workflow's events to the activity; ``LINEAGE`` additionally
-            forwards history this workflow received from its parent. The
+            forwards history this workflow received from its parent;
+            ``START_EVENT_ONLY`` sends only this workflow's start event. The
             default (``None``) propagates nothing.
 
         Returns
@@ -164,8 +182,9 @@ class WorkflowContext(ABC):
         propagation: PropagationScope | None
             Optional history propagation scope. ``OWN_HISTORY`` sends this
             workflow's events to the child; ``LINEAGE`` additionally forwards
-            history this workflow received from its parent. The default
-            (``None``) propagates nothing.
+            history this workflow received from its parent;
+            ``START_EVENT_ONLY`` sends only this workflow's start event. The
+            default (``None``) propagates nothing.
 
         Returns
         -------

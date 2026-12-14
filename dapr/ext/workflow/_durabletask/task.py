@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import math
+import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any, Callable, Generator, Generic, Optional, TypeVar, Union
@@ -90,6 +91,17 @@ class OrchestrationContext(ABC):
         pass
 
     @abstractmethod
+    def new_guid(self) -> uuid.UUID:
+        """Create a new GUID that is safe for replay within an orchestration.
+
+        Returns
+        -------
+        uuid.UUID
+            A new, deterministically generated GUID.
+        """
+        pass
+
+    @abstractmethod
     def create_timer(self, fire_at: Union[datetime, timedelta]) -> Task:
         """Create a Timer Task to fire after at the specified deadline.
 
@@ -131,7 +143,8 @@ class OrchestrationContext(ABC):
             Controls whether this workflow's history is propagated to the activity.
             ``None`` (default) propagates nothing. ``OWN_HISTORY`` sends this
             workflow's own events; ``LINEAGE`` additionally forwards any history
-            this workflow itself received from its parent.
+            this workflow itself received from its parent; ``START_EVENT_ONLY``
+            sends only this workflow's ``ExecutionStarted`` event.
 
         Returns
         -------
@@ -170,7 +183,9 @@ class OrchestrationContext(ABC):
             Controls whether this workflow's history is propagated to the child
             workflow. ``None`` (default) propagates nothing. ``OWN_HISTORY``
             sends this workflow's own events; ``LINEAGE`` additionally forwards
-            any history this workflow itself received from its parent.
+            any history this workflow itself received from its parent;
+            ``START_EVENT_ONLY`` sends only this workflow's ``ExecutionStarted``
+            event.
 
         Returns
         -------
@@ -246,7 +261,8 @@ class OrchestrationContext(ABC):
         no history was propagated.
 
         Propagated history is populated when a parent workflow calls this
-        workflow with a propagation scope (``OWN_HISTORY`` or ``LINEAGE``)
+        workflow with a propagation scope (``OWN_HISTORY``, ``LINEAGE`` or
+        ``START_EVENT_ONLY``)
         and the runtime has propagation enabled. The result is a structured
         view of the caller's recorded events; use it to introspect upstream
         activities or child workflows before deciding what to do.

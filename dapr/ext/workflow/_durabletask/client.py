@@ -160,6 +160,92 @@ def new_orchestration_state(
     )
 
 
+# eventID and pageSize are both uint32 on the wire; protobuf rejects anything
+# outside this with a message naming neither the argument nor the reason.
+_MAX_UINT32 = 2**32 - 1
+
+
+def _new_list_request(
+    page_size: Optional[int], continuation_token: Optional[str]
+) -> pb.ListInstanceIDsRequest:
+    """Build a ListInstanceIDs request, rejecting page sizes the stores mishandle.
+
+    Raises:
+        ValueError: If page_size is given and is not between 1 and the uint32 the
+        wire allows. Zero is not "no limit": state stores disagree on it, and at
+        least one loops forever while another indexes out of range on it.
+    """
+    if page_size is not None and not 1 <= page_size <= _MAX_UINT32:
+        raise ValueError(
+            f'page_size must be between 1 and {_MAX_UINT32}, got {page_size}. '
+            'Pass None rather than 0 to leave the limit to the runtime; a 0 reaches '
+            'the state store, which may return an endless page or fail on it.'
+        )
+
+    return pb.ListInstanceIDsRequest(pageSize=page_size, continuationToken=continuation_token)
+
+
+def _new_rerun_request(
+    instance_id: str,
+    event_id: int,
+    *,
+    new_instance_id: Optional[str],
+    input: Optional[Any],
+    overwrite_input: bool,
+    new_child_instance_id: Optional[str],
+    app_id: Optional[str],
+) -> pb.RerunWorkflowFromEventRequest:
+    """Build a RerunWorkflowFromEvent request.
+
+    ``input`` and ``overwrite_input`` mirror the wire, which needs both: the
+    replacement input rides in a non-optional ``StringValue``, so "leave the
+    input alone" and "replace it with null" are only distinguishable through the
+    flag. Callers of the public client express that as one argument; see
+    :data:`dapr.ext.workflow.UNSET`.
+
+    Raises:
+        ValueError: If event_id falls outside the uint32 range the wire allows,
+        or if either instance ID is an empty string. The runtime validates
+        neither: protobuf rejects an out-of-range event_id with a message naming
+        neither the argument nor the reason, and an empty ID is taken literally.
+    """
+    if not 0 <= event_id <= _MAX_UINT32:
+        negative_hint = (
+            ' The runtime reports -1 for history events it assigns no ID to, and those '
+            'cannot be rerun from.'
+            if event_id < 0
+            else ''
+        )
+        raise ValueError(
+            f'event_id must be between 0 and {_MAX_UINT32}, got {event_id}.{negative_hint}'
+        )
+
+    # Both ID fields have explicit presence: None leaves them unset and the runtime
+    # generates an ID, while '' sets them to empty and the runtime takes it literally,
+    # producing an instance it cannot schedule reminders for.
+    for name, value in (
+        ('new_instance_id', new_instance_id),
+        ('new_child_instance_id', new_child_instance_id),
+    ):
+        if value == '':
+            raise ValueError(
+                f'{name} must be a non-empty ID or None, got an empty string. None asks '
+                'the runtime to generate one; an empty string is used as the ID itself.'
+            )
+
+    return pb.RerunWorkflowFromEventRequest(
+        sourceInstanceID=instance_id,
+        eventID=event_id,
+        newInstanceID=new_instance_id,
+        input=wrappers_pb2.StringValue(value=shared.to_json(input))
+        if overwrite_input and input is not None
+        else None,
+        overwriteInput=overwrite_input,
+        newChildWorkflowInstanceID=new_child_instance_id,
+        router=new_task_router(app_id),
+    )
+
+
 class TaskHubGrpcClient:
     def __init__(
         self,
@@ -222,6 +308,29 @@ class TaskHubGrpcClient:
         reuse_id_policy: Optional[WorkflowIdReusePolicy] = None,
         app_id: Optional[str] = None,
     ) -> str:
+        res = self.schedule_new_orchestration_with_result(
+            orchestrator,
+            input=input,
+            instance_id=instance_id,
+            start_at=start_at,
+            app_id=app_id,
+        )
+        return res.instanceId
+
+    def schedule_new_orchestration_with_result(
+        self,
+        orchestrator: Union[task.Orchestrator[TInput, TOutput], str],
+        *,
+        input: Optional[TInput] = None,
+        instance_id: Optional[str] = None,
+        start_at: Optional[datetime] = None,
+        app_id: Optional[str] = None,
+    ) -> pb.CreateInstanceResponse:
+        """Like schedule_new_orchestration, but returns the sidecar's whole response.
+
+        The response carries ``staged`` next to the instance ID. It takes no
+        reuse_id_policy, which is deprecated and never reaches the sidecar.
+        """
         name = orchestrator if isinstance(orchestrator, str) else task.get_name(orchestrator)
 
         input_pb = (
@@ -238,8 +347,7 @@ class TaskHubGrpcClient:
         )
 
         self._logger.info(f"Starting new '{name}' instance with ID = '{req.instanceId}'.")
-        res: pb.CreateInstanceResponse = self._stub.StartInstance(req)
-        return res.instanceId
+        return self._stub.StartInstance(req)
 
     def get_orchestration_state(
         self,
@@ -438,6 +546,19 @@ class TaskHubGrpcClient:
         data: Optional[Any] = None,
         app_id: Optional[str] = None,
     ):
+        self.raise_orchestration_event_with_result(
+            instance_id, event_name, data=data, app_id=app_id
+        )
+
+    def raise_orchestration_event_with_result(
+        self,
+        instance_id: str,
+        event_name: str,
+        *,
+        data: Optional[Any] = None,
+        app_id: Optional[str] = None,
+    ) -> pb.RaiseEventResponse:
+        """Like raise_orchestration_event, but returns the sidecar's response."""
         req = pb.RaiseEventRequest(
             instanceId=instance_id,
             name=event_name,
@@ -446,7 +567,7 @@ class TaskHubGrpcClient:
         )
 
         self._logger.info(f"Raising event '{event_name}' for instance '{instance_id}'.")
-        self._stub.RaiseEvent(req)
+        return self._stub.RaiseEvent(req)
 
     def terminate_orchestration(
         self,
@@ -456,6 +577,19 @@ class TaskHubGrpcClient:
         recursive: bool = True,
         app_id: Optional[str] = None,
     ):
+        self.terminate_orchestration_with_result(
+            instance_id, output=output, recursive=recursive, app_id=app_id
+        )
+
+    def terminate_orchestration_with_result(
+        self,
+        instance_id: str,
+        *,
+        output: Optional[Any] = None,
+        recursive: bool = True,
+        app_id: Optional[str] = None,
+    ) -> pb.TerminateResponse:
+        """Like terminate_orchestration, but returns the sidecar's response."""
         req = pb.TerminateRequest(
             instanceId=instance_id,
             output=wrappers_pb2.StringValue(value=shared.to_json(output)) if output else None,
@@ -464,7 +598,7 @@ class TaskHubGrpcClient:
         )
 
         self._logger.info(f"Terminating instance '{instance_id}'.")
-        self._stub.TerminateInstance(req)
+        return self._stub.TerminateInstance(req)
 
     def suspend_orchestration(
         self,
@@ -472,12 +606,21 @@ class TaskHubGrpcClient:
         *,
         app_id: Optional[str] = None,
     ):
+        self.suspend_orchestration_with_result(instance_id, app_id=app_id)
+
+    def suspend_orchestration_with_result(
+        self,
+        instance_id: str,
+        *,
+        app_id: Optional[str] = None,
+    ) -> pb.SuspendResponse:
+        """Like suspend_orchestration, but returns the sidecar's response."""
         req = pb.SuspendRequest(
             instanceId=instance_id,
             router=new_task_router(app_id),
         )
         self._logger.info(f"Suspending instance '{instance_id}'.")
-        self._stub.SuspendInstance(req)
+        return self._stub.SuspendInstance(req)
 
     def resume_orchestration(
         self,
@@ -485,12 +628,21 @@ class TaskHubGrpcClient:
         *,
         app_id: Optional[str] = None,
     ):
+        self.resume_orchestration_with_result(instance_id, app_id=app_id)
+
+    def resume_orchestration_with_result(
+        self,
+        instance_id: str,
+        *,
+        app_id: Optional[str] = None,
+    ) -> pb.ResumeResponse:
+        """Like resume_orchestration, but returns the sidecar's response."""
         req = pb.ResumeRequest(
             instanceId=instance_id,
             router=new_task_router(app_id),
         )
         self._logger.info(f"Resuming instance '{instance_id}'.")
-        self._stub.ResumeInstance(req)
+        return self._stub.ResumeInstance(req)
 
     def purge_orchestration(
         self,
@@ -506,3 +658,60 @@ class TaskHubGrpcClient:
         )
         self._logger.info(f"Purging instance '{instance_id}'.")
         self._stub.PurgeInstances(req)
+
+    def list_instance_ids(
+        self, *, page_size: Optional[int] = None, continuation_token: Optional[str] = None
+    ) -> pb.ListInstanceIDsResponse:
+        req = _new_list_request(page_size, continuation_token)
+        return self._stub.ListInstanceIDs(req)
+
+    def get_instance_history(self, instance_id: str) -> list[pb.HistoryEvent]:
+        req = pb.GetInstanceHistoryRequest(instanceId=instance_id)
+        res: pb.GetInstanceHistoryResponse = self._stub.GetInstanceHistory(req)
+        return list(res.events)
+
+    def rerun_orchestration_from_event(
+        self,
+        instance_id: str,
+        event_id: int,
+        *,
+        new_instance_id: Optional[str] = None,
+        input: Optional[Any] = None,
+        overwrite_input: bool = False,
+        new_child_instance_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+    ) -> str:
+        res = self.rerun_orchestration_from_event_with_result(
+            instance_id,
+            event_id,
+            new_instance_id=new_instance_id,
+            input=input,
+            overwrite_input=overwrite_input,
+            new_child_instance_id=new_child_instance_id,
+            app_id=app_id,
+        )
+        return res.newInstanceID
+
+    def rerun_orchestration_from_event_with_result(
+        self,
+        instance_id: str,
+        event_id: int,
+        *,
+        new_instance_id: Optional[str] = None,
+        input: Optional[Any] = None,
+        overwrite_input: bool = False,
+        new_child_instance_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+    ) -> pb.RerunWorkflowFromEventResponse:
+        """Like rerun_orchestration_from_event, but returns the sidecar's response."""
+        req = _new_rerun_request(
+            instance_id,
+            event_id,
+            new_instance_id=new_instance_id,
+            input=input,
+            overwrite_input=overwrite_input,
+            new_child_instance_id=new_child_instance_id,
+            app_id=app_id,
+        )
+        self._logger.info(f"Rerunning instance '{instance_id}' from event {event_id}.")
+        return self._stub.RerunWorkflowFromEvent(req)

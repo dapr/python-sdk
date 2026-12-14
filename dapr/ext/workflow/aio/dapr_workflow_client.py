@@ -16,9 +16,10 @@ limitations under the License.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Optional, TypeVar, Union
+from typing import Any, AsyncIterator, Optional, Sequence, TypeVar, Union
 from warnings import warn
 
+from grpc import StatusCode
 from grpc.aio import AioRpcError
 
 from dapr.aio.clients.grpc.interceptors import DaprClientTimeoutInterceptorAsync
@@ -28,9 +29,23 @@ from dapr.conf import settings
 from dapr.conf.helpers import GrpcEndpoint
 from dapr.ext.workflow._durabletask import client
 from dapr.ext.workflow._durabletask.aio import client as aioclient
+from dapr.ext.workflow._durabletask.aio.internal.shared import ClientInterceptor
+from dapr.ext.workflow.dapr_workflow_client import _workflow_name
 from dapr.ext.workflow.logger import Logger, LoggerOptions
 from dapr.ext.workflow.util import get_grpc_channel_options, getAddress
 from dapr.ext.workflow.workflow_context import Workflow
+from dapr.ext.workflow.workflow_management import (
+    UNSET,
+    WorkflowHistoryEvent,
+    WorkflowInstanceIdPage,
+    _listing_unsupported_message,
+    _unimplemented_message,
+)
+from dapr.ext.workflow.workflow_operation_result import (
+    WorkflowOperationResult,
+    WorkflowRerunResult,
+    WorkflowScheduleResult,
+)
 from dapr.ext.workflow.workflow_state import WorkflowState
 
 T = TypeVar('T')
@@ -51,6 +66,8 @@ class DaprWorkflowClient:
         port: Optional[str] = None,
         logger_options: Optional[LoggerOptions] = None,
         max_grpc_message_length: Optional[int] = None,
+        api_timeout_seconds: Optional[float] = None,
+        interceptors: Optional[Sequence[ClientInterceptor]] = None,
     ):
         """Initializes the async workflow client.
 
@@ -65,6 +82,21 @@ class DaprWorkflowClient:
                 ``DAPR_GRPC_MAX_INBOUND_MESSAGE_SIZE_BYTES`` env var (if non-zero),
                 then the gRPC default (4 MiB). ``0`` in either source means
                 "no opinion" and falls through to the next source.
+            api_timeout_seconds: Default deadline in seconds for this client's calls to the
+                sidecar, such as ``schedule_new_workflow`` and ``get_workflow_state``. It
+                overrides ``DAPR_API_TIMEOUT_SECONDS`` for this client only, so a hung call
+                fails with ``DEADLINE_EXCEEDED`` without bounding other Dapr calls in the
+                process. ``None`` (the default) falls back to ``DAPR_API_TIMEOUT_SECONDS``,
+                and to no deadline when that is unset. It does not apply to
+                ``wait_for_workflow_start`` and ``wait_for_workflow_completion``, which are
+                bounded only by their own ``timeout_in_seconds``.
+            interceptors: Additional gRPC client interceptors applied to every call this client
+                makes to the sidecar, for example to add request metadata or record tracing
+                and metrics. The built-in timeout interceptor is always appended after these.
+                ``None`` (the default) adds none.
+
+        Raises:
+            ValueError: If ``api_timeout_seconds`` is not greater than 0.
         """
         address = getAddress(host, port)
 
@@ -80,13 +112,15 @@ class DaprWorkflowClient:
             metadata = ((DAPR_API_TOKEN_HEADER, settings.DAPR_API_TOKEN),)
         options = self._logger.get_options()
         channel_options = get_grpc_channel_options(max_grpc_message_length)
+        timeout_interceptor = DaprClientTimeoutInterceptorAsync(api_timeout_seconds)
+        all_interceptors = [*(interceptors or ()), timeout_interceptor]
         self.__obj = aioclient.AsyncTaskHubGrpcClient(
             host_address=uri.endpoint,
             metadata=metadata,
             secure_channel=uri.tls,
             log_handler=options.log_handler,
             log_formatter=options.log_formatter,
-            interceptors=[DaprClientTimeoutInterceptorAsync()],
+            interceptors=all_interceptors,
             channel_options=channel_options,
         )
 
@@ -131,12 +165,7 @@ class DaprWorkflowClient:
                 DeprecationWarning,
                 stacklevel=2,
             )
-        if isinstance(workflow, str):
-            workflow_name = workflow
-        elif hasattr(workflow, '_dapr_alternate_name'):
-            workflow_name = workflow.__dict__['_dapr_alternate_name']
-        else:
-            workflow_name = workflow.__name__
+        workflow_name = _workflow_name(workflow)
         return await self.__obj.schedule_new_orchestration(
             workflow_name,
             input=input,
@@ -145,6 +174,47 @@ class DaprWorkflowClient:
             reuse_id_policy=reuse_id_policy,
             app_id=app_id,
         )
+
+    async def schedule_new_workflow_with_result(
+        self,
+        workflow: Union[Workflow, str],
+        *,
+        input: Optional[TInput] = None,
+        instance_id: Optional[str] = None,
+        start_at: Optional[datetime] = None,
+        app_id: Optional[str] = None,
+    ) -> WorkflowScheduleResult:
+        """Schedules a new workflow instance, and reports whether the sidecar staged it.
+
+           Works like schedule_new_workflow, without the deprecated reuse_id_policy.
+
+           With the ``WorkflowsStagedOperations`` preview feature on, a sidecar that has
+           no workflow worker connected stages the start: it saves it and runs it once a
+           worker connects. The result says whether that happened.
+
+        Args:
+            workflow: The workflow to schedule. Can be a workflow callable or a workflow name string.
+            input: The optional input to pass to the scheduled workflow instance. This must be a
+            serializable value.
+            instance_id: The unique ID of the workflow instance to schedule. If not specified, a
+            new GUID value is used.
+            start_at: The time when the workflow instance should start executing.
+            If not specified or if a date-time in the past is specified, the workflow instance will
+            be scheduled immediately.
+            app_id: The optional ID of another app to schedule the workflow on. See
+            schedule_new_workflow.
+
+        Returns:
+            The ID of the scheduled workflow instance, and whether the sidecar staged the start.
+        """
+        res = await self.__obj.schedule_new_orchestration_with_result(
+            _workflow_name(workflow),
+            input=input,
+            instance_id=instance_id,
+            start_at=start_at,
+            app_id=app_id,
+        )
+        return WorkflowScheduleResult(instance_id=res.instanceId, staged=res.staged)
 
     async def get_workflow_state(
         self,
@@ -162,8 +232,10 @@ class DaprWorkflowClient:
             app_id: The optional ID of the app hosting the workflow instance, when it is
             hosted by a different app. The target app's WorkflowAccessPolicy governs whether
             this operation is permitted.
-            Requires a Dapr runtime with cross-app workflow support; older runtimes
-            ignore app_id and apply the operation to the local app.
+            Requires a Dapr runtime with cross-app workflow support. An older runtime
+            drops the routing rather than refusing it, so the rerun targets a local
+            instance carrying the same ID if one exists, and fails as not found if
+            not. Check the runtime version before relying on this argument.
 
         Returns:
             The current state of the workflow instance, or None if the workflow instance does not
@@ -309,6 +381,37 @@ class DaprWorkflowClient:
             instance_id, event_name, data=data, app_id=app_id
         )
 
+    async def raise_workflow_event_with_result(
+        self,
+        instance_id: str,
+        event_name: str,
+        *,
+        data: Optional[Any] = None,
+        app_id: Optional[str] = None,
+    ) -> WorkflowOperationResult:
+        """Sends an event to a workflow instance, and reports whether the sidecar staged it.
+
+           Works like raise_workflow_event.
+
+           With the ``WorkflowsStagedOperations`` preview feature on, a sidecar that has
+           no workflow worker connected stages the event: it saves it and runs it once a
+           worker connects. The result says whether that happened.
+
+        Args:
+            instance_id: The ID of the workflow instance that will handle the event.
+            event_name: The name of the event. Event names are case-insensitive.
+            data: The serializable data payload to include with the event.
+            app_id: The optional ID of the app hosting the workflow instance, when it is
+            hosted by a different app. See raise_workflow_event.
+
+        Returns:
+            Whether the sidecar staged the operation.
+        """
+        res = await self.__obj.raise_orchestration_event_with_result(
+            instance_id, event_name, data=data, app_id=app_id
+        )
+        return WorkflowOperationResult(staged=res.staged)
+
     async def terminate_workflow(
         self,
         instance_id: str,
@@ -349,6 +452,37 @@ class DaprWorkflowClient:
             app_id=app_id,
         )
 
+    async def terminate_workflow_with_result(
+        self,
+        instance_id: str,
+        *,
+        output: Optional[Any] = None,
+        recursive: bool = True,
+        app_id: Optional[str] = None,
+    ) -> WorkflowOperationResult:
+        """Terminates a workflow instance, and reports whether the sidecar staged it.
+
+           Works like terminate_workflow.
+
+           With the ``WorkflowsStagedOperations`` preview feature on, a sidecar that has
+           no workflow worker connected stages the termination: it saves it and runs it once a
+           worker connects. The result says whether that happened.
+
+        Args:
+            instance_id: The ID of the workflow instance to terminate.
+            output: The optional output to set for the terminated workflow instance.
+            recursive: The optional flag to terminate all child workflows.
+            app_id: The optional ID of the app hosting the workflow instance, when it is
+            hosted by a different app. See terminate_workflow.
+
+        Returns:
+            Whether the sidecar staged the operation.
+        """
+        res = await self.__obj.terminate_orchestration_with_result(
+            instance_id, output=output, recursive=recursive, app_id=app_id
+        )
+        return WorkflowOperationResult(staged=res.staged)
+
     async def pause_workflow(
         self,
         instance_id: str,
@@ -368,6 +502,31 @@ class DaprWorkflowClient:
         """
         return await self.__obj.suspend_orchestration(instance_id, app_id=app_id)
 
+    async def pause_workflow_with_result(
+        self,
+        instance_id: str,
+        *,
+        app_id: Optional[str] = None,
+    ) -> WorkflowOperationResult:
+        """Suspends a workflow instance, and reports whether the sidecar staged it.
+
+           Works like pause_workflow.
+
+           With the ``WorkflowsStagedOperations`` preview feature on, a sidecar that has
+           no workflow worker connected stages the pause: it saves it and runs it once a
+           worker connects. The result says whether that happened.
+
+        Args:
+            instance_id: The instance ID of the workflow to suspend.
+            app_id: The optional ID of the app hosting the workflow instance, when it is
+            hosted by a different app. See pause_workflow.
+
+        Returns:
+            Whether the sidecar staged the operation.
+        """
+        res = await self.__obj.suspend_orchestration_with_result(instance_id, app_id=app_id)
+        return WorkflowOperationResult(staged=res.staged)
+
     async def resume_workflow(
         self,
         instance_id: str,
@@ -385,6 +544,31 @@ class DaprWorkflowClient:
             ignore app_id and apply the operation to the local app.
         """
         return await self.__obj.resume_orchestration(instance_id, app_id=app_id)
+
+    async def resume_workflow_with_result(
+        self,
+        instance_id: str,
+        *,
+        app_id: Optional[str] = None,
+    ) -> WorkflowOperationResult:
+        """Resumes a paused workflow instance, and reports whether the sidecar staged it.
+
+           Works like resume_workflow.
+
+           With the ``WorkflowsStagedOperations`` preview feature on, a sidecar that has
+           no workflow worker connected stages the resume: it saves it and runs it once a
+           worker connects. The result says whether that happened.
+
+        Args:
+            instance_id: The instance ID of the workflow to resume.
+            app_id: The optional ID of the app hosting the workflow instance, when it is
+            hosted by a different app. See resume_workflow.
+
+        Returns:
+            Whether the sidecar staged the operation.
+        """
+        res = await self.__obj.resume_orchestration_with_result(instance_id, app_id=app_id)
+        return WorkflowOperationResult(staged=res.staged)
 
     async def purge_workflow(
         self,
@@ -405,3 +589,214 @@ class DaprWorkflowClient:
             ignore app_id and apply the operation to the local app.
         """
         return await self.__obj.purge_orchestration(instance_id, recursive, app_id=app_id)
+
+    async def list_workflow_instance_ids(
+        self, *, page_size: Optional[int] = None, continuation_token: Optional[str] = None
+    ) -> WorkflowInstanceIdPage:
+        """Fetches one page of workflow instance IDs for this app.
+
+        The listing is scoped to the app and namespace of the sidecar this
+        client is connected to. Needs a Dapr runtime of 1.17 or newer, which is
+        where the RPC landed. Use iter_workflow_instance_ids instead unless you
+        need to hold on to the continuation token yourself, for example to
+        resume paging in a later request.
+
+        Args:
+            page_size: The maximum number of instance IDs to return, between 1
+            and 4294967295. Defaults to leaving the limit unset, in which case
+            how many come back is up to the runtime and the state store behind
+            it. Pass None rather than 0 for that: a 0 reaches the store, which
+            may answer with an endless page or fail on it.
+            continuation_token: The token from a previous page, to start this
+            page where that one ended. Defaults to starting from the first page.
+
+        Returns:
+            A page of instance IDs, and the token for the next page if there is one.
+
+        Raises:
+            ValueError: If page_size is given and is not between 1 and 4294967295.
+            NotImplementedError: If the sidecar has no actor state store, or its
+            store cannot list keys, which this API needs and many stores lack.
+        """
+        try:
+            res = await self.__obj.list_instance_ids(
+                page_size=page_size, continuation_token=continuation_token
+            )
+        except AioRpcError as error:
+            if error.code() == StatusCode.UNIMPLEMENTED:
+                raise NotImplementedError(
+                    _unimplemented_message('Listing workflow instances')
+                ) from error
+            advice = _listing_unsupported_message(error.details() or '')
+            if advice is None:
+                raise
+            raise NotImplementedError(advice) from error
+        return WorkflowInstanceIdPage._from_proto(res)
+
+    async def iter_workflow_instance_ids(self, *, page_size: int = 1024) -> AsyncIterator[str]:
+        """Iterates over every workflow instance ID for this app, paging as it goes.
+
+        Pages are fetched lazily, so abandoning the iterator early stops the
+        requests too. Iteration ends on the first page that comes back without
+        a usable continuation token.
+
+        Args:
+            page_size: The maximum number of instance IDs to fetch per request.
+
+        Yields:
+            Instance IDs, in the order the runtime returns them.
+        """
+        continuation_token = None
+        while True:
+            page = await self.list_workflow_instance_ids(
+                page_size=page_size, continuation_token=continuation_token
+            )
+            for instance_id in page.instance_ids:
+                yield instance_id
+            if not page.continuation_token:
+                return
+            continuation_token = page.continuation_token
+
+    async def get_workflow_history(self, instance_id: str) -> list[WorkflowHistoryEvent]:
+        """Fetches the full execution history of a workflow instance.
+
+        Needs a Dapr runtime of 1.17 or newer, which is where the RPC landed.
+
+        Args:
+            instance_id: The unique ID of the workflow instance to read.
+
+        Returns:
+            The instance's history events, oldest first.
+
+        Raises:
+            NotImplementedError: If the sidecar predates 1.17 and has no such RPC.
+            grpc.aio.AioRpcError: With code NOT_FOUND if no such instance exists,
+            or if it has been purged.
+        """
+        try:
+            events = await self.__obj.get_instance_history(instance_id)
+        except AioRpcError as error:
+            if error.code() != StatusCode.UNIMPLEMENTED:
+                raise
+            raise NotImplementedError(_unimplemented_message('Reading workflow history')) from error
+        return [WorkflowHistoryEvent._from_proto(event) for event in events]
+
+    async def rerun_workflow_from_event(
+        self,
+        instance_id: str,
+        event_id: int,
+        *,
+        new_instance_id: Optional[str] = None,
+        input: Any = UNSET,
+        new_child_workflow_instance_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+    ) -> str:
+        """Starts a new workflow instance that replays a completed one up to an event.
+
+        History up to event_id is replayed rather than re-executed, and
+        execution resumes from there. The source instance is left untouched.
+
+        The source instance must have reached a terminal state, must not be a
+        child workflow, and event_id must name an event the runtime can restart
+        from — a scheduled activity, a created timer, or a created child
+        workflow. get_workflow_history reports which events qualify via
+        WorkflowHistoryEvent.is_rerunnable.
+
+        Args:
+            instance_id: The unique ID of the workflow instance to rerun.
+            event_id: The WorkflowHistoryEvent.event_id to resume from. This is
+            the event's own ID, not its position in the history list.
+            new_instance_id: The ID to give the new instance. Defaults to a
+            random ID. Pass None rather than an empty string to get the default:
+            the runtime accepts '' and creates an instance whose ID is empty,
+            which it then cannot schedule reminders for.
+            input: Replacement input for the event being rerun. Omit it to keep
+            the original input; pass None to clear it, in which case the rerun
+            activity receives None where it previously received its recorded
+            input. Forwarding code that has to express "not supplied" can pass
+            :data:`dapr.ext.workflow.UNSET` explicitly. Supplying it at all is
+            rejected when event_id names a timer, which accepts no input.
+            new_child_workflow_instance_id: The ID to give the new child
+            workflow instance. Only accepted when event_id names a child
+            workflow creation event.
+            app_id: The optional ID of the app hosting the workflow instance, when it is
+            hosted by a different app. The target app's WorkflowAccessPolicy governs whether
+            this operation is permitted.
+            Requires a Dapr runtime with cross-app workflow support; older runtimes
+            ignore app_id and apply the operation to the local app.
+            The listing and history APIs take no app_id: their requests carry no
+            router, and the runtime scopes both to the calling app.
+
+        Returns:
+            The ID of the new workflow instance.
+
+        Raises:
+            ValueError: If event_id falls outside 0 to 4294967295, which
+            includes the -1 the runtime reports for history events it assigns no
+            ID to, or if new_instance_id or new_child_workflow_instance_id is an
+            empty string rather than None.
+            grpc.aio.AioRpcError: With code INVALID_ARGUMENT if the source instance
+            is a child workflow, has not finished, or if event_id names an event
+            that rejects these arguments — a timer given an input, or a detached
+            workflow used as the starting point. NOT_FOUND if event_id names any
+            other event that cannot be rerun from, and ALREADY_EXISTS if
+            new_instance_id is already in use.
+        """
+        input_supplied = input is not UNSET
+        return await self.__obj.rerun_orchestration_from_event(
+            instance_id,
+            event_id,
+            new_instance_id=new_instance_id,
+            input=input if input_supplied else None,
+            overwrite_input=input_supplied,
+            new_child_instance_id=new_child_workflow_instance_id,
+            app_id=app_id,
+        )
+
+    async def rerun_workflow_from_event_with_result(
+        self,
+        instance_id: str,
+        event_id: int,
+        *,
+        new_instance_id: Optional[str] = None,
+        input: Any = UNSET,
+        new_child_workflow_instance_id: Optional[str] = None,
+        app_id: Optional[str] = None,
+    ) -> WorkflowRerunResult:
+        """Reruns a workflow instance from an event, and reports whether the sidecar staged it.
+
+           Works like rerun_workflow_from_event.
+
+           With the ``WorkflowsStagedOperations`` preview feature on, a sidecar that has
+           no workflow worker connected stages the rerun: it saves it and runs it once a
+           worker connects. The result says whether that happened.
+
+        Args:
+            instance_id: The unique ID of the workflow instance to rerun.
+            event_id: The WorkflowHistoryEvent.event_id to resume from.
+            new_instance_id: The ID to give the new instance. Defaults to a random ID.
+            input: Replacement input for the event being rerun. Omit it to keep the
+            original input; pass None to clear it.
+            new_child_workflow_instance_id: The ID to give the new child workflow
+            instance. Only accepted when event_id names a child workflow creation event.
+            app_id: The optional ID of the app hosting the workflow instance, when it is
+            hosted by a different app. See rerun_workflow_from_event.
+
+        Returns:
+            The ID of the new workflow instance, and whether the sidecar staged the rerun.
+
+        Raises:
+            ValueError: As rerun_workflow_from_event does.
+            grpc.aio.AioRpcError: As rerun_workflow_from_event does.
+        """
+        input_supplied = input is not UNSET
+        res = await self.__obj.rerun_orchestration_from_event_with_result(
+            instance_id,
+            event_id,
+            new_instance_id=new_instance_id,
+            input=input if input_supplied else None,
+            overwrite_input=input_supplied,
+            new_child_instance_id=new_child_workflow_instance_id,
+            app_id=app_id,
+        )
+        return WorkflowRerunResult(new_instance_id=res.newInstanceID, staged=res.staged)
