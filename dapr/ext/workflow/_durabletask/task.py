@@ -143,7 +143,8 @@ class OrchestrationContext(ABC):
             Controls whether this workflow's history is propagated to the activity.
             ``None`` (default) propagates nothing. ``OWN_HISTORY`` sends this
             workflow's own events; ``LINEAGE`` additionally forwards any history
-            this workflow itself received from its parent.
+            this workflow itself received from its parent; ``START_EVENT_ONLY``
+            sends only this workflow's ``ExecutionStarted`` event.
 
         Returns
         -------
@@ -182,7 +183,9 @@ class OrchestrationContext(ABC):
             Controls whether this workflow's history is propagated to the child
             workflow. ``None`` (default) propagates nothing. ``OWN_HISTORY``
             sends this workflow's own events; ``LINEAGE`` additionally forwards
-            any history this workflow itself received from its parent.
+            any history this workflow itself received from its parent;
+            ``START_EVENT_ONLY`` sends only this workflow's ``ExecutionStarted``
+            event.
 
         Returns
         -------
@@ -258,7 +261,8 @@ class OrchestrationContext(ABC):
         no history was propagated.
 
         Propagated history is populated when a parent workflow calls this
-        workflow with a propagation scope (``OWN_HISTORY`` or ``LINEAGE``)
+        workflow with a propagation scope (``OWN_HISTORY``, ``LINEAGE`` or
+        ``START_EVENT_ONLY``)
         and the runtime has propagation enabled. The result is a structured
         view of the caller's recorded events; use it to introspect upstream
         activities or child workflows before deciding what to do.
