@@ -58,16 +58,19 @@ name cannot collide with the separator.
   `GetSessionConfig.num_recent_events` (0 means none) and `after_timestamp` filter the events.
 - `list_sessions` is served from the indexes: the returned sessions carry no events and no state.
 - `append_event` returns early for partial events, writes the session record first, then app
-  and user state, then the index, and only then updates the in-memory session. A failure
-  leaves the in-memory session unchanged.
+  and user state, then the index, and only then updates the in-memory session.
+  - If the record write fails, nothing is stored and the in-memory events and marker are
+    unchanged. `temp:` keys are already applied to `session.state`.
+  - If a later write fails, the event is already stored. The next append on the same object
+    raises `StaleSessionError`, and `app:` or `user:` changes that were not written are lost.
 - Concurrency: every record is written with an ETag and `first-write` concurrency. Index and
   state records are re-read and retried, with a short random pause, when another writer wins. The session record carries
   a `marker`, mirrored in `Session._storage_update_marker`; a mismatch raises `StaleSessionError`.
 
 ## Limits
 
-- The three writes of one `append_event` are not atomic. A crash between them can leave the
-  index or the shared state one append behind the session record.
+- The three writes of one `append_event` are not atomic. A crash or a failed write between
+  them can leave the index or the shared state one append behind the session record.
 - A record that does not exist yet is created without an ETag. The retry logic relies on the
   state store rejecting a `first-write` that carries no ETag for an existing key, which not
   every store does.
