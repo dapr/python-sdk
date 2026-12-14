@@ -60,15 +60,19 @@ react_graph_memory = builder.compile(checkpointer=memory)
 async def main():
     config = {'configurable': {'thread_id': 'async-1'}}
 
-    messages = [HumanMessage(content='Add 3 and 4.')]
-    messages = await react_graph_memory.ainvoke({'messages': messages}, config)
-    for m in messages['messages']:
-        m.pretty_print()
+    try:
+        messages = [HumanMessage(content='Add 3 and 4.')]
+        messages = await react_graph_memory.ainvoke({'messages': messages}, config)
+        for m in messages['messages']:
+            m.pretty_print()
 
-    messages = [HumanMessage(content='Multiply the result by 2.')]
-    messages = await react_graph_memory.ainvoke({'messages': messages}, config)
-    for m in messages['messages']:
-        m.pretty_print()
+        messages = [HumanMessage(content='Multiply the result by 2.')]
+        messages = await react_graph_memory.ainvoke({'messages': messages}, config)
+        for m in messages['messages']:
+            m.pretty_print()
+    finally:
+        # Close the async Dapr client while the event loop that used it is still running.
+        await memory.aclose()
 
 
 asyncio.run(main())

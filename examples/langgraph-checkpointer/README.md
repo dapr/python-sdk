@@ -60,7 +60,8 @@ dapr run --app-id langgraph-checkpointer --app-port 5001 --dapr-grpc-port 5002 -
 
 `DaprCheckpointer` also implements LangGraph's async checkpointer methods (`aput`, `aput_writes`,
 `alist` and `aget_tuple`) on top of the async Dapr client, so it works with `ainvoke` and
-`astream`. `agent_async.py` is the same agent as above, run with `await graph.ainvoke(...)`:
+`astream`. The async client belongs to the event loop that first used it, so call
+`await checkpointer.aclose()` before that loop ends. `agent_async.py` is the same agent as above, run with `await graph.ainvoke(...)`:
 
 <!-- STEP
 name: Run async agent
