@@ -29,6 +29,7 @@ import dapr.ext.workflow._durabletask.internal.helpers as helpers
 import dapr.ext.workflow._durabletask.internal.protos as pb
 from dapr.ext.workflow import PropagatedHistory, PropagationScope
 from dapr.ext.workflow._durabletask import task, worker
+from dapr.ext.workflow.dapr_workflow_context import DaprWorkflowContext
 
 TEST_LOGGER = logging.getLogger('tests')
 TEST_INSTANCE_ID = 'wiring-instance'
@@ -123,6 +124,83 @@ def test_call_sub_orchestrator_emits_lineage_when_requested():
     create = result.actions[0].createChildWorkflow
     assert create.HasField('historyPropagationScope')
     assert create.historyPropagationScope == pb.HISTORY_PROPAGATION_SCOPE_LINEAGE
+
+
+def _execute_single_step(orchestrator) -> list[pb.WorkflowAction]:
+    """Run one orchestrator turn and return the actions it emitted."""
+    registry = worker._Registry()
+    name = registry.add_orchestrator(orchestrator)
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(
+        TEST_INSTANCE_ID,
+        [],
+        [
+            helpers.new_workflow_started_event(),
+            helpers.new_execution_started_event(name, TEST_INSTANCE_ID, encoded_input=None),
+        ],
+    )
+    return list(result.actions)
+
+
+def test_start_event_only_scope_maps_to_proto_value_3():
+    assert PropagationScope.START_EVENT_ONLY.value == 3
+    assert PropagationScope.START_EVENT_ONLY.value == pb.HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY
+
+
+def test_existing_scope_values_are_unchanged():
+    assert PropagationScope.NONE.value == 0
+    assert PropagationScope.OWN_HISTORY.value == 1
+    assert PropagationScope.LINEAGE.value == 2
+
+
+def test_call_activity_emits_start_event_only_when_requested():
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        yield ctx.call_activity(
+            _no_op_activity, input=1, propagation=PropagationScope.START_EVENT_ONLY
+        )
+
+    actions = _execute_single_step(orchestrator)
+
+    schedule = actions[0].scheduleTask
+    assert schedule.HasField('historyPropagationScope')
+    assert schedule.historyPropagationScope == 3
+
+
+def test_call_sub_orchestrator_emits_start_event_only_when_requested():
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        yield ctx.call_sub_orchestrator(
+            'ChildWf', input=None, propagation=PropagationScope.START_EVENT_ONLY
+        )
+
+    actions = _execute_single_step(orchestrator)
+
+    create = actions[0].createChildWorkflow
+    assert create.HasField('historyPropagationScope')
+    assert create.historyPropagationScope == 3
+
+
+def test_workflow_context_call_activity_emits_start_event_only():
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        workflow_ctx = DaprWorkflowContext(ctx)
+        yield workflow_ctx.call_activity(
+            'ToolActivity', input=1, propagation=PropagationScope.START_EVENT_ONLY
+        )
+
+    actions = _execute_single_step(orchestrator)
+
+    assert actions[0].scheduleTask.historyPropagationScope == 3
+
+
+def test_workflow_context_call_child_workflow_emits_start_event_only():
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        workflow_ctx = DaprWorkflowContext(ctx)
+        yield workflow_ctx.call_child_workflow(
+            'ChildWf', input=None, propagation=PropagationScope.START_EVENT_ONLY
+        )
+
+    actions = _execute_single_step(orchestrator)
+
+    assert actions[0].createChildWorkflow.historyPropagationScope == 3
 
 
 # --- Incoming: ctx.get_propagated_history is populated ----------------------
@@ -232,3 +310,58 @@ def test_activity_executor_propagated_history_is_none_by_default():
         task_execution_id='exec-1',
     )
     assert captured['history'] is None
+
+
+def test_activity_executor_exposes_start_event_only_history():
+    """An activity called with START_EVENT_ONLY sees just the caller's
+    ExecutionStarted event, tags included."""
+    captured: dict[str, PropagatedHistory | None] = {'history': None}
+
+    def reading_activity(ctx: task.ActivityContext, _):
+        captured['history'] = ctx.get_propagated_history()
+        return 'ok'
+
+    registry = worker._Registry()
+    activity_name = registry.add_activity(reading_activity)
+    executor = worker._ActivityExecutor(TEST_LOGGER)
+
+    start_event = pb.HistoryEvent(
+        eventId=0,
+        executionStarted=pb.ExecutionStartedEvent(
+            name='Caller',
+            workflowInstance=pb.WorkflowInstance(instanceId='parent-instance'),
+            tags={'run': 'r-1'},
+        ),
+    )
+    history_proto = pb.PropagatedHistory(
+        scope=pb.HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY,
+        chunks=[
+            pb.PropagatedHistoryChunk(
+                appId='parent-app',
+                instanceId='parent-instance',
+                workflowName='Caller',
+                rawEvents=[start_event.SerializeToString()],
+            ),
+        ],
+    )
+    propagated = PropagatedHistory.from_proto(history_proto)
+    assert propagated is not None
+
+    executor.execute(
+        reading_activity,
+        orchestration_id='wf-1',
+        name=activity_name,
+        task_id=1,
+        encoded_input=json.dumps(None),
+        task_execution_id='exec-1',
+        propagated_history=propagated,
+    )
+
+    history = captured['history']
+    assert history is not None
+    assert history.scope == PropagationScope.START_EVENT_ONLY
+    assert len(history.events) == 1
+    started = history.events[0].executionStarted
+    assert started.name == 'Caller'
+    assert started.workflowInstance.instanceId == 'parent-instance'
+    assert dict(started.tags) == {'run': 'r-1'}
