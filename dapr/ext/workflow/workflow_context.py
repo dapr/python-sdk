@@ -128,7 +128,8 @@ class WorkflowContext(ABC):
         propagation: PropagationScope | None
             Optional history propagation scope. ``OWN_HISTORY`` sends this
             workflow's events to the activity; ``LINEAGE`` additionally
-            forwards history this workflow received from its parent. The
+            forwards history this workflow received from its parent;
+            ``START_EVENT_ONLY`` sends only this workflow's start event. The
             default (``None``) propagates nothing.
 
         Returns
@@ -164,8 +165,9 @@ class WorkflowContext(ABC):
         propagation: PropagationScope | None
             Optional history propagation scope. ``OWN_HISTORY`` sends this
             workflow's events to the child; ``LINEAGE`` additionally forwards
-            history this workflow received from its parent. The default
-            (``None``) propagates nothing.
+            history this workflow received from its parent;
+            ``START_EVENT_ONLY`` sends only this workflow's start event. The
+            default (``None``) propagates nothing.
 
         Returns
         -------

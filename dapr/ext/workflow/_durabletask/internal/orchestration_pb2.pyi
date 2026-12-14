@@ -93,6 +93,13 @@ class _HistoryPropagationScopeEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrappe
     chain. Any propagated history this workflow received from its
     parent is forwarded to the child.
     """
+    HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY: _HistoryPropagationScope.ValueType  # 3
+    """Propagate only the caller's ExecutionStarted event: its name, input,
+    instance and tags, without the events that followed it or any
+    ancestral history. Use it when the child needs to know which run
+    called it but not what that run has done. An engine that predates
+    this value sends OWN_HISTORY instead.
+    """
 
 class HistoryPropagationScope(_HistoryPropagationScope, metaclass=_HistoryPropagationScopeEnumTypeWrapper):
     """HistoryPropagationScope controls how history is propagated to a child
@@ -111,6 +118,13 @@ HISTORY_PROPAGATION_SCOPE_LINEAGE: HistoryPropagationScope.ValueType  # 2
 """Propagate the caller's own history events AND the full ancestral
 chain. Any propagated history this workflow received from its
 parent is forwarded to the child.
+"""
+HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY: HistoryPropagationScope.ValueType  # 3
+"""Propagate only the caller's ExecutionStarted event: its name, input,
+instance and tags, without the events that followed it or any
+ancestral history. Use it when the child needs to know which run
+called it but not what that run has done. An engine that predates
+this value sends OWN_HISTORY instead.
 """
 Global___HistoryPropagationScope: _TypeAlias = HistoryPropagationScope  # noqa: Y015
 
