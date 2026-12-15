@@ -14,7 +14,11 @@ limitations under the License.
 """
 
 # Import your main classes here
-from dapr.ext.workflow._durabletask.task import FailureDetails, TaskFailedError
+from dapr.ext.workflow._durabletask.task import (
+    FailureDetails,
+    NonRetryableError,
+    TaskFailedError,
+)
 from dapr.ext.workflow.dapr_workflow_client import DaprWorkflowClient
 from dapr.ext.workflow.dapr_workflow_context import DaprWorkflowContext, when_all, when_any
 from dapr.ext.workflow.mcp import DaprMCPClient, MCPToolDef
@@ -61,6 +65,7 @@ __all__ = [
     'alternate_name',
     'RetryPolicy',
     'TaskFailedError',
+    'NonRetryableError',
     'FailureDetails',
     'PropagationScope',
     'PropagatedHistory',
