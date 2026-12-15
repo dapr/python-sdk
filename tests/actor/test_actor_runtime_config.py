@@ -86,6 +86,12 @@ class ActorRuntimeConfigTests(unittest.TestCase):
         self.assertNotIn('actorTurnWaitTimeout', config.as_dict())
         self.assertNotIn('actor_turn_wait_timeout', config.as_dict())
 
+    def test_actor_turn_wait_timeout_rejects_non_positive_values(self):
+        for invalid in (timedelta(0), timedelta(seconds=-1)):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    ActorRuntimeConfig(actor_turn_wait_timeout=invalid)
+
     def test_default_config_with_reentrancy(self):
         reentrancyConfig = ActorReentrancyConfig(enabled=True)
         config = ActorRuntimeConfig(reentrancy=reentrancyConfig)

@@ -193,11 +193,16 @@ class ActorRuntimeConfig:
                 actor types.
             actor_turn_wait_timeout (Optional[datetime.timedelta]): Maximum time a call
                 waits in the per-actor turn queue before failing with
-                :class:`DaprInternalError`. Defaults to None (wait indefinitely). A
-                reasonable starting value is around your daprd actor call timeout, since
-                after that the caller has already given up. This is an SDK-only setting
-                and is not sent to daprd.
+                :class:`DaprInternalError`. Defaults to None (wait indefinitely). Must be
+                positive when set. A reasonable starting value is around your daprd actor
+                call timeout, since after that the caller has already given up. This is an
+                SDK-only setting and is not sent to daprd.
+
+        Raises:
+            ValueError: If ``actor_turn_wait_timeout`` is less than or equal to zero.
         """
+        if actor_turn_wait_timeout is not None and actor_turn_wait_timeout <= timedelta(0):
+            raise ValueError('actor_turn_wait_timeout must be positive')
         self._entities: Set[str] = set()
         self._actor_idle_timeout = actor_idle_timeout
         self._actor_scan_interval = actor_scan_interval

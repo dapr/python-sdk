@@ -1480,7 +1480,19 @@ class ActorManagerTurnTests(unittest.TestCase):
         async def scenario() -> None:
             held_task, actor = await self._hold_append('a')
             deactivation = asyncio.ensure_future(self._manager.deactivate_actor(self._actor_id))
+            timed_call = asyncio.ensure_future(
+                self._manager.dispatch(
+                    self._actor_id,
+                    'Append',
+                    self._serializer.serialize('b'),
+                    turn_wait_timeout=0.01,
+                )
+            )
             await _let_pending_tasks_run()
+
+            with self.assertRaises(DaprInternalError) as raised:
+                await asyncio.wait_for(timed_call, 5)
+            self.assertIn('timed out after 0.01s waiting for its turn', str(raised.exception))
             self.assertFalse(deactivation.done())
 
             actor.release.set()
@@ -1490,3 +1502,4 @@ class ActorManagerTurnTests(unittest.TestCase):
 
         _run(scenario())
         self.assertIn('deactivated', self._log)
+        self.assertNotIn('b started', self._log)
