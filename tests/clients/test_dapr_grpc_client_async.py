@@ -28,6 +28,7 @@ from grpc import StatusCode
 
 from dapr.aio.clients import DaprClient
 from dapr.aio.clients.grpc import subscription as subscription_module
+from dapr.aio.clients.grpc._response import AsyncConfigurationWatcher
 from dapr.aio.clients.grpc.client import DaprGrpcClientAsync
 from dapr.aio.clients.grpc.subscription import MAX_RECONNECT_ATTEMPTS
 from dapr.clients.exceptions import DaprGrpcError
@@ -39,7 +40,6 @@ from dapr.clients.grpc._request import BulkPublishEntry, TransactionalStateOpera
 from dapr.clients.grpc._response import (
     ConfigurationItem,
     ConfigurationResponse,
-    ConfigurationWatcher,
     DaprResponse,
     UnlockResponseStatus,
 )
@@ -666,6 +666,25 @@ class DaprGrpcClientAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(['value1'], resp.headers['hkey1'])
         self.assertEqual(['test-token'], resp.headers['hdapr-api-token'])
 
+    async def test_get_state_sends_read_consistency(self):
+        dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
+        await dapr.get_state(store_name='statestore', key='key_1')
+        self.assertEqual(
+            Consistency.unspecified.value, self._fake_dapr_server.last_get_state_consistency
+        )
+
+        with self.assertRaises(ValueError):
+            await dapr.get_state(store_name='statestore', key='key_1', consistency='strong')
+
+        # unspecified comes last so the recorded value changes back to it.
+        for consistency in (Consistency.strong, Consistency.eventual, Consistency.unspecified):
+            with self.subTest(consistency=consistency):
+                await dapr.get_state(store_name='statestore', key='key_1', consistency=consistency)
+                self.assertEqual(
+                    consistency.value, self._fake_dapr_server.last_get_state_consistency
+                )
+        await dapr.close()
+
     async def test_get_save_delete_state(self):
         dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
         key = 'key_1'
@@ -924,7 +943,7 @@ class DaprGrpcClientAsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_subscribe_configuration(self):
         dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
 
-        def mock_watch(self, stub, store_name, keys, handler, config_metadata):
+        async def mock_watch(self, stub, store_name, keys, handler, config_metadata):
             handler(
                 'id',
                 ConfigurationResponse(
@@ -937,15 +956,16 @@ class DaprGrpcClientAsyncTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.items['k'].value, 'test')
             self.assertEqual(resp.items['k'].version, '1.7.0')
 
-        with patch.object(ConfigurationWatcher, 'watch_configuration', mock_watch):
+        with patch.object(AsyncConfigurationWatcher, 'watch_configuration', mock_watch):
             await dapr.subscribe_configuration(
                 store_name='configurationstore', keys=['k'], handler=handler
             )
 
     async def test_unsubscribe_configuration(self):
         dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
+        # Like daprd, the fake sidecar answers ok=False for an id it has no subscription for.
         res = await dapr.unsubscribe_configuration(store_name='configurationstore', id='k')
-        self.assertTrue(res)
+        self.assertFalse(res)
 
     async def test_query_state(self):
         dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
