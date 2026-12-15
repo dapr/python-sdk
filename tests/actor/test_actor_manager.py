@@ -1378,3 +1378,115 @@ class ActorManagerTurnTests(unittest.TestCase):
         self.assertIs(actor, registered.actor)
         self.assertEqual('act-1', registered.activation_id)
         self.assertNotIn('deactivated', self._log)
+
+    def test_turn_wait_timeout_fails_second_call_without_running_method(self):
+        async def scenario() -> None:
+            held_task, actor = await self._hold_append('a')
+
+            with self.assertRaises(DaprInternalError) as raised:
+                await asyncio.wait_for(
+                    self._manager.dispatch(
+                        self._actor_id,
+                        'Append',
+                        self._serializer.serialize('b'),
+                        turn_wait_timeout=0.01,
+                    ),
+                    5,
+                )
+            self.assertIn('timed out after 0.01s waiting for its turn', str(raised.exception))
+
+            actor.release.set()
+            await asyncio.wait_for(held_task, 5)
+
+        _run(scenario())
+
+        self.assertEqual(['x', 'a'], self._stored_items())
+        self.assertNotIn('b started', self._log)
+
+    def test_actor_method_timeout_error_surfaces_directly(self):
+        async def raise_timeout(_actor):
+            raise asyncio.TimeoutError('downstream call timed out')
+
+        async def scenario() -> None:
+            with self.assertRaises(asyncio.TimeoutError) as raised:
+                await self._manager._dispatch_internal(
+                    self._actor_id,
+                    self._manager._timer_method_context,
+                    raise_timeout,
+                    turn_wait_timeout=0.05,
+                )
+            self.assertEqual('downstream call timed out', str(raised.exception))
+
+        _run(scenario())
+
+    def test_timer_and_reminder_respect_turn_wait_timeout(self):
+        async def scenario() -> None:
+            held_task, actor = await self._hold_append('a')
+
+            with self.assertRaises(DaprInternalError) as timer_err:
+                await asyncio.wait_for(
+                    self._manager.fire_timer(
+                        self._actor_id,
+                        'test_timer',
+                        b'{"callback": "timer_cb", "data": "x"}',
+                        turn_wait_timeout=0.01,
+                    ),
+                    5,
+                )
+            self.assertIn('timed out after 0.01s waiting for its turn', str(timer_err.exception))
+
+            actor.release.set()
+            await asyncio.wait_for(held_task, 5)
+
+        _run(scenario())
+
+        async def reminder_scenario() -> None:
+            type_info = ActorTypeInformation.create(TurnTrackingActor)
+            ctx = ActorRuntimeContext(type_info, self._serializer, self._serializer, self._client)
+            manager = ActorManager(ctx)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def hold_turn() -> None:
+                async with manager._turn_lock.turn(self._actor_id.id):
+                    entered.set()
+                    await release.wait()
+
+            holder = asyncio.ensure_future(hold_turn())
+            await asyncio.wait_for(entered.wait(), 5)
+
+            reminder_body = self._serializer.serialize(
+                {'dueTime': '0h0m1s', 'period': '0h0m1s', 'data': 'cmVtaW5k'}
+            )
+            with mock.patch.object(type_info, 'is_remindable', return_value=True):
+                with self.assertRaises(DaprInternalError) as rem_err:
+                    await asyncio.wait_for(
+                        manager.fire_reminder(
+                            self._actor_id,
+                            'test_reminder',
+                            reminder_body,
+                            turn_wait_timeout=0.01,
+                        ),
+                        5,
+                    )
+            self.assertIn('timed out after 0.01s waiting for its turn', str(rem_err.exception))
+
+            release.set()
+            await asyncio.wait_for(holder, 5)
+
+        _run(reminder_scenario())
+
+    def test_deactivate_actor_still_waits_for_turn_when_timeout_is_set(self):
+        async def scenario() -> None:
+            held_task, actor = await self._hold_append('a')
+            deactivation = asyncio.ensure_future(self._manager.deactivate_actor(self._actor_id))
+            await _let_pending_tasks_run()
+            self.assertFalse(deactivation.done())
+
+            actor.release.set()
+            with self.assertRaises(DaprInternalError):
+                await asyncio.wait_for(held_task, 5)
+            await asyncio.wait_for(deactivation, 5)
+
+        _run(scenario())
+        self.assertIn('deactivated', self._log)

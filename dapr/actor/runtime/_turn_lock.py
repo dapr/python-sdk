@@ -20,6 +20,10 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Deque, Dict, Optional, Tuple
 
 
+class ActorTurnTimeoutError(Exception):
+    """Raised when a call times out waiting for its turn on an actor."""
+
+
 def _resolve(future: 'asyncio.Future[None]') -> None:
     if not future.done():
         future.set_result(None)
@@ -72,14 +76,17 @@ class ActorTurnLock:
 
     @asynccontextmanager
     async def turn(
-        self, actor_id: str, reentrancy_id: Optional[str] = None
+        self,
+        actor_id: str,
+        reentrancy_id: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> AsyncIterator[ActorTurn]:
         """Holds the actor's turn while the body runs, releasing it on every outcome.
 
         A call whose reentrancy ID matches the running turn enters it once the turn allows
         reentrancy, without queueing behind other callers.
         """
-        entry, reentered = await self._acquire(actor_id, reentrancy_id or None)
+        entry, reentered = await self._acquire(actor_id, reentrancy_id or None, timeout)
         try:
             yield ActorTurn(self, entry, reentered)
         finally:
@@ -99,7 +106,10 @@ class ActorTurnLock:
             )
 
     async def _acquire(
-        self, actor_id: str, reentrancy_id: Optional[str]
+        self,
+        actor_id: str,
+        reentrancy_id: Optional[str],
+        timeout: Optional[float] = None,
     ) -> Tuple[_TurnEntry, bool]:
         with self._sync:
             entry = self._entries.setdefault(actor_id, _TurnEntry())
@@ -117,7 +127,10 @@ class ActorTurnLock:
             entry.waiters.append(waiter)
 
         try:
-            await waiter.future
+            try:
+                await asyncio.wait_for(waiter.future, timeout)
+            except asyncio.TimeoutError as ex:
+                raise ActorTurnTimeoutError from ex
         except BaseException:
             with self._sync:
                 if waiter.granted:

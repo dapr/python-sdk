@@ -167,6 +167,7 @@ class ActorRuntimeConfig:
         reentrancy: Optional[ActorReentrancyConfig] = None,
         reminders_storage_partitions: Optional[int] = None,
         actor_type_configs: List[ActorTypeConfig] = [],
+        actor_turn_wait_timeout: Optional[timedelta] = None,
     ):
         """Inits :class:`ActorRuntimeConfig` to configure actors when dapr runtime starts.
 
@@ -190,6 +191,12 @@ class ActorRuntimeConfig:
                 storage.
             actor_type_configs (List[ActorTypeConfig]): Configure the behavior of specific
                 actor types.
+            actor_turn_wait_timeout (Optional[datetime.timedelta]): Maximum time a call
+                waits in the per-actor turn queue before failing with
+                :class:`DaprInternalError`. Defaults to None (wait indefinitely). A
+                reasonable starting value is around your daprd actor call timeout, since
+                after that the caller has already given up. This is an SDK-only setting
+                and is not sent to daprd.
         """
         self._entities: Set[str] = set()
         self._actor_idle_timeout = actor_idle_timeout
@@ -199,6 +206,7 @@ class ActorRuntimeConfig:
         self._reentrancy = reentrancy
         self._reminders_storage_partitions = reminders_storage_partitions
         self._entitiesConfig: List[ActorTypeConfig] = actor_type_configs
+        self._actor_turn_wait_timeout = actor_turn_wait_timeout
 
     @property
     def entities(self) -> FrozenSet[str]:
@@ -239,6 +247,11 @@ class ActorRuntimeConfig:
     def actor_type_configs(self) -> List[ActorTypeConfig]:
         """Returns a snapshot of the per-actor-type configurations."""
         return list(self._entitiesConfig)
+
+    @property
+    def actor_turn_wait_timeout(self) -> Optional[timedelta]:
+        """Returns the maximum time a call waits for its turn on an actor."""
+        return self._actor_turn_wait_timeout
 
     def update_entities(self, entities: List[str]) -> None:
         """Updates actor types in entities property.

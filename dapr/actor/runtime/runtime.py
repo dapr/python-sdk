@@ -164,6 +164,7 @@ class ActorRuntime:
             request_body,
             activation_id,
             reentrancy_id=reentrancy_id_for_turn,
+            turn_wait_timeout=cls._turn_wait_timeout(),
         )
 
     @classmethod
@@ -192,7 +193,13 @@ class ActorRuntime:
         if not manager:
             raise ValueError(f'{actor_type_name} is not registered.')
         activation_id = await cls._trusted_activation_id(manager, activation_id)
-        await manager.fire_reminder(ActorId(actor_id), name, state, activation_id)
+        await manager.fire_reminder(
+            ActorId(actor_id),
+            name,
+            state,
+            activation_id,
+            turn_wait_timeout=cls._turn_wait_timeout(),
+        )
 
     @classmethod
     async def fire_timer(
@@ -219,7 +226,13 @@ class ActorRuntime:
         if not manager:
             raise ValueError(f'{actor_type_name} is not registered.')
         activation_id = await cls._trusted_activation_id(manager, activation_id)
-        await manager.fire_timer(ActorId(actor_id), name, state, activation_id)
+        await manager.fire_timer(
+            ActorId(actor_id),
+            name,
+            state,
+            activation_id,
+            turn_wait_timeout=cls._turn_wait_timeout(),
+        )
 
     @classmethod
     def set_actor_config(cls, config: ActorRuntimeConfig) -> None:
@@ -235,6 +248,11 @@ class ActorRuntime:
     def get_actor_config(cls) -> ActorRuntimeConfig:
         """Gets :class:`ActorRuntimeConfig`."""
         return cls._actor_config
+
+    @classmethod
+    def _turn_wait_timeout(cls) -> Optional[float]:
+        timeout = cls._actor_config.actor_turn_wait_timeout
+        return timeout.total_seconds() if timeout is not None else None
 
     @classmethod
     def _reentrancy_enabled(cls, actor_type_name: str) -> bool:
