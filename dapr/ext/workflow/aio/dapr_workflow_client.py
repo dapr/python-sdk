@@ -760,7 +760,7 @@ class DaprWorkflowClient:
             continuation_token: The token from a previous page, to start this
             page where that one ended. Defaults to starting from the first page.
             instance_id_prefix: Only list the instances whose ID starts with
-            this, such as ``f'{schedule_name}_'`` for the runs of a workflow
+            this, such as ``"<name>_<owner>_"`` for the runs of a workflow
             schedule. A page can then hold fewer IDs than page_size, or none,
             while more remain. A runtime that predates this filter ignores it
             and lists every instance.
@@ -802,11 +802,13 @@ class DaprWorkflowClient:
         Args:
             page_size: The maximum number of instance IDs to fetch per request.
             instance_id_prefix: Only iterate over the instances whose ID starts
-            with this, as for list_workflow_instance_ids.
+            with this, as for list_workflow_instance_ids. The iterator checks
+            the prefix too, so it holds on a runtime that predates the filter.
 
         Yields:
             Instance IDs, in the order the runtime returns them.
         """
+        prefix = instance_id_prefix or ''
         continuation_token = None
         while True:
             page = await self.list_workflow_instance_ids(
@@ -815,7 +817,8 @@ class DaprWorkflowClient:
                 instance_id_prefix=instance_id_prefix,
             )
             for instance_id in page.instance_ids:
-                yield instance_id
+                if instance_id.startswith(prefix):
+                    yield instance_id
             if not page.continuation_token:
                 return
             continuation_token = page.continuation_token

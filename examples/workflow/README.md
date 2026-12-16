@@ -681,7 +681,10 @@ This example starts a workflow on a schedule with the schedule APIs on
 - `get_workflow_schedule()` and `list_workflow_schedules()` return
   `WorkflowSchedule` records whose `status` carries the state, the run count,
   the next run time and how the last run went.
-- `iter_workflow_instance_ids(instance_id_prefix=...)` lists the runs.
+- `iter_workflow_instance_ids(instance_id_prefix=...)` lists the runs by
+  `<schedule name>_<owner>_`, with the owner read from the triggered run's ID.
+  `<schedule name>_` alone would also match the runs of a same-named schedule
+  that another app created to target this one.
 - `delete_workflow_schedule()` stops and removes the schedule. Runs it already
   started are left alone.
 

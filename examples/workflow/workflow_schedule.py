@@ -18,7 +18,8 @@
    the next scheduled one.
 3. ``get_workflow_schedule()`` is polled until the schedule has no runs left.
 4. ``iter_workflow_instance_ids(instance_id_prefix=...)`` lists the runs, whose
-   instance IDs all start with ``"<schedule name>_"``.
+   instance IDs all start with ``"<schedule name>_<owner>_"``. The owner is
+   read from the triggered run's ID.
 5. ``delete_workflow_schedule()`` removes the schedule. Its runs are left alone,
    so they are purged here.
 """
@@ -64,6 +65,17 @@ def list_schedule_names(client: wf.DaprWorkflowClient) -> list[str]:
             return names
 
 
+def run_id_prefix_of(name: str, run_id: str) -> str:
+    """Returns the instance ID prefix of the runs of this app's schedule ``name``.
+
+    A run's ID is ``"<name>_<owner>_<time>"``, and the owner tags the app that
+    created the schedule. ``"<name>_"`` alone would also match the runs of a
+    same-named schedule that another app created to target this one.
+    """
+    owner = run_id.removeprefix(f'{name}_').split('_', 1)[0]
+    return f'{name}_{owner}_'
+
+
 def main():
     client = wf.DaprWorkflowClient()
     wfr.start()
@@ -92,7 +104,8 @@ def main():
         present = schedule_name in list_schedule_names(client)
         print(f'*** list: schedule present={present}', flush=True)
 
-        run_ids = list(client.iter_workflow_instance_ids(instance_id_prefix=f'{schedule_name}_'))
+        run_id_prefix = run_id_prefix_of(schedule_name, run_id)
+        run_ids = list(client.iter_workflow_instance_ids(instance_id_prefix=run_id_prefix))
         print(f'*** runs: {len(run_ids)}', flush=True)
 
         client.delete_workflow_schedule(schedule_name)
