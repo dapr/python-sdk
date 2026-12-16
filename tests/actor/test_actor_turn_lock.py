@@ -278,22 +278,22 @@ class ActorTurnLockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(['next'], order)
         self.assertEqual({}, self._lock._entries)
 
-    async def test_waiter_timed_out_after_grant_does_not_stick_lock(self):
+    async def test_waiter_with_timeout_cancelled_after_grant_does_not_stick_lock(self):
         entered = asyncio.Event()
         release = asyncio.Event()
         order: List[str] = []
         waiters: List['asyncio.Task[None]'] = []
 
         async def timed_wait() -> None:
-            async with self._lock.turn('a', timeout=0.01):
+            async with self._lock.turn('a', timeout=WAIT_SECONDS):
                 order.append('granted')
 
         async def release_then_cancel_next() -> None:
             async with self._lock.turn('a'):
                 entered.set()
                 await release.wait()
-            # Same step as _release granting waiters[0]; simulate timeout firing
-            # before _resolve runs on the event loop.
+            # Same step as _release granting waiters[0]; cancel before _resolve
+            # runs on the event loop while waiting inside asyncio.wait_for.
             waiters[0].cancel()
 
         holder = asyncio.ensure_future(release_then_cancel_next())
