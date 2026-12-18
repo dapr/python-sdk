@@ -104,6 +104,25 @@ def test_get_put_delete_reset():
     assert cache.get('b') is None
 
 
+def test_write_of_a_generation_before_the_last_reset_is_dropped():
+    """A turn that outlived its stream must not write into the next stream's cache."""
+    cache = _WorkflowHistoryCache()
+    generation_old = cache.generation()
+    cache.reset()
+    generation_new = cache.generation()
+
+    cache.put('a', _events(3), generation_old)
+    assert cache.get('a') is None
+
+    cache.put('a', _events(2), generation_new)
+    cache.delete('a', generation_old)
+    cached = cache.get('a')
+    assert cached is not None and len(cached) == 2
+
+    cache.delete('a', generation_new)
+    assert cache.get('a') is None
+
+
 def test_count_cap_evicts_lru():
     clock = _Clock()
     cache = _WorkflowHistoryCache(max_instances=2, clock=clock)

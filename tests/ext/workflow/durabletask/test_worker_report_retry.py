@@ -13,6 +13,8 @@
 """A result the worker fails to report is retried, and never leaves the sidecar waiting."""
 
 import contextlib
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -38,7 +40,6 @@ from dapr.ext.workflow._durabletask.worker import (
     _REPORT_RETRY_JITTER,
     _RESULT_SEND_TIMEOUT,
     _SHORT_LIVED_STREAM,
-    _STREAM_START_GRACE,
     _TEARDOWN_RECONNECT_DELAY,
     _TEARDOWN_RECONNECT_DELAY_MAX,
     _TEARDOWN_RECONNECT_DELAY_RESET_AFTER,
@@ -411,6 +412,20 @@ class _RpcError(grpc.RpcError):
         return self._details
 
 
+def _run_report(report_steps: Iterator[float], worker: TaskHubGrpcWorker) -> None:
+    """Runs a report to its end, waiting out each retry delay on the worker's shutdown event.
+
+    Stands in for the retry scheduler, so that a fake clock can stand in for the event.
+    """
+    for retry_delay in report_steps:
+        worker._shutdown.wait(retry_delay)
+
+
+def _report_on_a_new_worker(report: MagicMock, teardown_stream: object) -> None:
+    worker = TaskHubGrpcWorker()
+    _run_report(worker._report_with_retry(report, 'the result', teardown_stream), worker)
+
+
 class _Clock:
     """Stands in for the worker's monotonic clock and its shutdown event.
 
@@ -495,7 +510,10 @@ def _report_on_a_clock(
             patches.enter_context(
                 patch('dapr.ext.workflow._durabletask.worker.random.uniform', return_value=jitter)
             )
-        worker._report_with_retry(report, 'the result', teardown_stream, retries=retries)
+        _run_report(
+            worker._report_with_retry(report, 'the result', teardown_stream, retries=retries),
+            worker,
+        )
     return _Reported(report, teardown_stream, attempts, closed_at[0] if closed_at else None)
 
 
@@ -734,7 +752,7 @@ def test_error_about_the_result_itself_is_a_report_rejected(code: grpc.StatusCod
     teardown_stream = MagicMock()
 
     with pytest.raises(ReportRejected, match=f'{code.name}.*the result is malformed'):
-        TaskHubGrpcWorker()._report_with_retry(report, 'the result', teardown_stream)
+        _report_on_a_new_worker(report, teardown_stream)
 
     assert report.call_count == 1
     teardown_stream.assert_not_called()
@@ -803,7 +821,7 @@ def test_size_limit_error_of_grpc_is_a_result_too_large(details: str) -> None:
     teardown_stream = MagicMock()
 
     with pytest.raises(ResultTooLarge) as too_large:
-        TaskHubGrpcWorker()._report_with_retry(report, 'the result', teardown_stream)
+        _report_on_a_new_worker(report, teardown_stream)
 
     assert (too_large.value.size, too_large.value.limit) == (5000000, 4194304)
     assert '5000000 bytes' in str(too_large.value)
@@ -929,7 +947,8 @@ def test_report_is_not_retried_once_its_stream_has_ended() -> None:
     report = MagicMock(side_effect=_RpcError(grpc.StatusCode.DEADLINE_EXCEEDED))
 
     started_at = time.monotonic()
-    worker._report_with_retry(report, 'the result', worker._make_stream_teardown(stream))
+    teardown_stream = worker._make_stream_teardown(stream)
+    _run_report(worker._report_with_retry(report, 'the result', teardown_stream), worker)
 
     assert report.call_count == 1
     assert time.monotonic() - started_at < _REPORT_RETRY_DELAY / 2
@@ -948,7 +967,9 @@ def test_report_in_flight_on_a_replaced_channel_is_not_retried() -> None:
     report_mock = MagicMock(side_effect=report)
     with patch('dapr.ext.workflow._durabletask.worker.shared.get_grpc_channel'):
         with worker._sidecar_stub():
-            worker._report_with_retry(report_mock, 'the result', teardown_stream)
+            _run_report(
+                worker._report_with_retry(report_mock, 'the result', teardown_stream), worker
+            )
 
     assert report_mock.call_count == 1
     channel.close.assert_called_once()
@@ -1080,7 +1101,7 @@ def test_reconnect_delay_counts_only_how_long_the_stream_worked_before_the_faili
     report = MagicMock(side_effect=lambda timeout: _timing_out(clock, timeout))
 
     with patch('dapr.ext.workflow._durabletask.worker.random.uniform', return_value=1.0):
-        worker._report_with_retry(report, 'the result', teardown_stream)
+        _run_report(worker._report_with_retry(report, 'the result', teardown_stream), worker)
 
     assert clock.now == pytest.approx(worked_for + _REPORT_RETRY_BUDGET)
     stream.cancel.assert_called_once()
@@ -1118,9 +1139,10 @@ def test_reconnect_delay_counts_the_stream_until_the_rejected_result_was_first_s
     result = pb.ActivityResponse(instanceId='instance', taskId=1, completionToken='token')
 
     with patch('dapr.ext.workflow._durabletask.worker.random.uniform', return_value=1.0):
-        worker._send_activity_response(
+        report_steps = worker._send_activity_response(
             activity_request, sidecar_stub, result, 'token', 'instance', teardown_stream
         )
+        _run_report(report_steps, worker)
 
     # The failure report ran from 65.5s, past a minute of the stream, until its budget ended.
     assert clock.now == pytest.approx(65.5 + _REPORT_RETRY_BUDGET)
@@ -1261,7 +1283,7 @@ def test_result_too_large_without_sizes_keeps_the_message_of_grpc() -> None:
     report = MagicMock(side_effect=_RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED, details))
 
     with pytest.raises(ResultTooLarge, match='after decompression larger than max 4194304'):
-        TaskHubGrpcWorker()._report_with_retry(report, 'the result', MagicMock())
+        _report_on_a_new_worker(report, MagicMock())
 
     assert report.call_count == 1
 
@@ -1373,6 +1395,44 @@ def test_stream_that_could_not_be_ended_is_not_taken_for_ended() -> None:
 
     assert not teardown_stream.stream_ended()
     channel.close.assert_not_called()
+
+
+class _FirstStreamFails(grpc.UnaryStreamClientInterceptor):
+    """Takes the first work item of the first stream and fails the read with ``error``,
+    leaving the call open, and hands out the later streams as they are."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        # Holds the calls, which grpcio cancels once nothing refers to them.
+        self.calls: list[Iterator[object]] = []
+
+    def intercept_unary_stream(
+        self,
+        continuation: Callable[[grpc.ClientCallDetails, object], Iterator[object]],
+        client_call_details: grpc.ClientCallDetails,
+        request: object,
+    ) -> Iterator[object]:
+        stream_call = continuation(client_call_details, request)
+        self.calls.append(stream_call)
+        if len(self.calls) == 1:
+            next(stream_call)
+            raise self._error
+        yield from stream_call
+
+
+@pytest.mark.parametrize(
+    'error', [RuntimeError('the reader failed'), ValueError('the reader failed')], ids=type
+)
+def test_stream_whose_reader_fails_is_closed_and_the_worker_reconnects(error: Exception) -> None:
+    """Only a shutdown ends the run loop. Anything else would leave the worker running without
+    getting work, with nothing to say so."""
+    interceptor = _FirstStreamFails(error)
+
+    with _sidecar('activity', [], [interceptor]) as sidecar:
+        assert sidecar.done.wait(10), 'the worker did not reconnect'
+
+        assert sidecar.streams_opened == 2
+        assert _wait_until(lambda: sidecar.streams_closed == 1), 'the failed stream is open'
 
 
 def test_dropped_stream_that_already_ended_keeps_its_channel() -> None:
@@ -1649,53 +1709,62 @@ def test_reader_reads_a_stream_while_the_channel_is_open() -> None:
     assert worker._begin_stream_read(stream)
 
 
-def test_channel_is_closed_only_once_a_stream_that_is_starting_has_started() -> None:
-    stream = _UncancellableStream()
+@pytest.mark.parametrize('stream_kind', ['with cancel()', 'generator'])
+def test_channel_close_does_not_wait_for_a_stream_in_its_first_read(stream_kind: str) -> None:
+    """The first read returns only with the first work item, which may never come. A generator
+    stream that starts its call after the close fails without a crash, as its method is not
+    registered."""
+    stream = MagicMock() if stream_kind == 'with cancel()' else _UncancellableStream()
     worker, channel = _worker_on_stream(stream)
     assert worker._begin_stream_read(stream)
 
-    with patch('dapr.ext.workflow._durabletask.worker._STREAM_START_GRACE', 5.0):
-        closer = threading.Thread(target=worker._close_channel)
-        closer.start()
-        closer.join(0.2)
-        assert closer.is_alive()
-        channel.close.assert_not_called()
-
-        worker._settle_stream_read(stream)
-        closer.join(2)
-
-    channel.close.assert_called_once()
-
-
-def test_channel_close_does_not_wait_for_a_stream_that_blocks_in_its_first_read() -> None:
-    """The first read returns only with the first work item, which may never come."""
-    assert 0 < _STREAM_START_GRACE <= 1
-    stream = _UncancellableStream()
-    worker, channel = _worker_on_stream(stream)
-    assert worker._begin_stream_read(stream)
-
-    with patch('dapr.ext.workflow._durabletask.worker._STREAM_START_GRACE', 0.1):
-        closer = threading.Thread(target=worker._close_channel)
-        closer.start()
-        closer.join(2)
+    closer = threading.Thread(target=worker._close_channel)
+    closer.start()
+    closer.join(2)
 
     assert not closer.is_alive()
     channel.close.assert_called_once()
 
 
-def test_channel_close_does_not_wait_for_a_stream_that_has_cancel() -> None:
-    """Its call was started when the stream was opened, with the channel held."""
-    stream = MagicMock()
-    worker, channel = _worker_on_stream(stream)
-    assert worker._begin_stream_read(stream)
+_STREAM_ON_A_CLOSED_CHANNEL_SCRIPT = """
+import grpc
 
-    with patch('dapr.ext.workflow._durabletask.worker._STREAM_START_GRACE', 5.0):
-        closer = threading.Thread(target=worker._close_channel)
-        closer.start()
-        closer.join(2)
+import dapr.ext.workflow._durabletask.internal.protos as pb
+from dapr.ext.workflow._durabletask.worker import TaskHubGrpcWorker
 
-    assert not closer.is_alive()
-    channel.close.assert_called_once()
+
+class WrapsStreamsInAGenerator(grpc.UnaryStreamClientInterceptor):
+    def intercept_unary_stream(self, continuation, client_call_details, request):
+        def lazy():
+            yield from continuation(client_call_details, request)
+
+        return lazy()
+
+
+worker = TaskHubGrpcWorker(host_address='localhost:1', interceptors=[WrapsStreamsInAGenerator()])
+worker._open_channel()
+stream = worker._stub.GetWorkItems(pb.GetWorkItemsRequest())
+worker._close_channel()
+try:
+    next(stream)
+except ValueError as error:
+    print(f'refused: {error}')
+"""
+
+
+def test_work_item_stream_that_starts_its_call_on_a_closed_channel_fails_without_a_crash() -> None:
+    """Through an interceptor that wraps it in a generator, the stream starts its call at the
+    reader's first read, which nothing keeps from coming after the channel was closed. grpcio
+    crashes the process on a method registered on a closed channel, so the stream's is not."""
+    result = subprocess.run(
+        [sys.executable, '-c', _STREAM_ON_A_CLOSED_CHANNEL_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, f'exit code {result.returncode}: {result.stderr}'
+    assert 'refused: Cannot invoke RPC' in result.stdout
 
 
 @pytest.mark.parametrize('round_number', range(5))
@@ -1706,24 +1775,6 @@ def test_worker_with_a_lazy_stream_stops_right_after_it_starts(round_number: int
         pass
 
     assert sidecar.streams_opened <= 1
-
-
-def test_first_read_of_an_older_stream_does_not_settle_the_stream_that_is_starting() -> None:
-    stream = _UncancellableStream()
-    worker, channel = _worker_on_stream(stream)
-    assert worker._begin_stream_read(stream)
-
-    with patch('dapr.ext.workflow._durabletask.worker._STREAM_START_GRACE', 5.0):
-        worker._settle_stream_read(_UncancellableStream())
-        closer = threading.Thread(target=worker._close_channel)
-        closer.start()
-        closer.join(0.2)
-        assert closer.is_alive()
-        channel.close.assert_not_called()
-        worker._settle_stream_read(stream)
-        closer.join(2)
-
-    channel.close.assert_called_once()
 
 
 def test_reader_does_not_start_a_stream_that_is_no_longer_the_workers() -> None:
@@ -1742,24 +1793,3 @@ def test_reader_does_not_start_a_stream_whose_channel_was_replaced() -> None:
         worker._make_stream_teardown(stream)()
 
     assert not worker._begin_stream_read(stream)
-
-
-def test_replaced_channel_is_closed_only_once_a_stream_that_is_starting_has_started() -> None:
-    stream = _UncancellableStream()
-    worker, channel = _worker_on_stream(stream)
-    assert worker._begin_stream_read(stream)
-
-    with (
-        patch('dapr.ext.workflow._durabletask.worker._STREAM_START_GRACE', 5.0),
-        patch('dapr.ext.workflow._durabletask.worker.shared.get_grpc_channel'),
-    ):
-        replacer = threading.Thread(target=worker._drop_stream, args=(stream, 5))
-        replacer.start()
-        replacer.join(0.2)
-        assert replacer.is_alive()
-        channel.close.assert_not_called()
-
-        worker._settle_stream_read(stream)
-        replacer.join(2)
-
-    channel.close.assert_called_once()

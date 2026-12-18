@@ -11,7 +11,10 @@
 
 import asyncio
 import contextlib
+import functools
+import heapq
 import inspect
+import itertools
 import logging
 import os
 import random
@@ -75,7 +78,7 @@ class ConcurrencyOptions:
 
     ``maximum_thread_pool_workers`` sizes the pool used to run sync activities and to
     deliver async-activity responses to the sidecar. Orchestrator work items run on a
-    second pool of the same size.
+    second pool of the same size, and retries of result reports that failed on a third.
     """
 
     def __init__(
@@ -91,10 +94,11 @@ class ConcurrencyOptions:
                 Defaults to ``100 * cpu_count``.
             maximum_concurrent_orchestration_work_items: Cap on concurrent orchestration work
                 items. Defaults to ``100 * cpu_count``.
-            maximum_thread_pool_workers: Size of each of the worker's two thread pools. Sync
-                activities and async-activity gRPC response sends share one; orchestrator
-                work items run on the other, so a worker can start up to twice this many
-                threads. Defaults to ``cpu_count + 4``.
+            maximum_thread_pool_workers: Size of each of the worker's three thread pools.
+                Sync activities and async-activity gRPC response sends share one, orchestrator
+                work items run on the second, and retries of result reports that failed on
+                the third, so a worker can start up to three times this many threads.
+                Defaults to ``cpu_count + 4``.
         """
         processor_count = os.cpu_count() or 1
         default_concurrency = 100 * processor_count
@@ -301,11 +305,6 @@ _MAX_RECONNECT_BACKOFF_MS = 15_000
 # How long stop() keeps the channel open for results that are still being sent or that become
 # ready while it stops, before it closes the channel.
 _STOP_DRAIN_TIMEOUT = 5.0
-# A stream handed out by an interceptor that wraps it in a generator starts its call at the first
-# read, not when it is opened. The channel is not closed while such a first read may still be
-# starting the call: until the read returns, or at most this long, as a first read returns only
-# with the first work item.
-_STREAM_START_GRACE = 0.5
 # A result that could not be reported is sent again, after a delay that starts at the first
 # delay and doubles up to the maximum, with jitter, for as long as the budget lasts since the
 # first attempt started. Each attempt's deadline is cut to what is left of the budget, and an
@@ -338,6 +337,182 @@ _GONE_REPORT_ERRORS = frozenset({grpc.StatusCode.NOT_FOUND, grpc.StatusCode.ALRE
 _REJECTED_REPORT_ERRORS = frozenset(
     {grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.OUT_OF_RANGE}
 )
+# How long stop() waits for the report retry timer to hand over the retries that still wait.
+_REPORT_RETRY_TIMER_STOP_TIMEOUT = 5.0
+# How long the idle retry timer sleeps before it looks at its queue again without a notify.
+_REPORT_RETRY_TIMER_IDLE_WAIT = 60.0
+
+# A result report run one attempt at a time: it yields each delay to wait before its next
+# attempt, so that the wait can happen off the thread that made the attempt.
+_ReportSteps = Generator[float, None, None]
+
+
+class _UnregisteredStreamsChannel(grpc.Channel):
+    """Hands out server-streaming methods without registering them with the channel.
+
+    Gotcha: through an interceptor, grpcio registers a method with the native channel when the
+    call starts, and registering it on a closed channel crashes the process with SIGSEGV. A
+    call that is not registered fails there with ``ValueError`` instead. The work-item stream is
+    the one call the worker does not start while it holds the channel (``_sidecar_stub``):
+    through an interceptor that wraps it in a generator, such as the OpenTelemetry gRPC
+    instrumentation, its call starts at the reader's first read, which nothing keeps from
+    coming after the channel was closed. Every other call is passed through as it is.
+    """
+
+    def __init__(self, channel: grpc.Channel) -> None:
+        self._channel = channel
+
+    def unary_stream(
+        self,
+        method: str,
+        request_serializer: Optional[Callable[[Any], bytes]] = None,
+        response_deserializer: Optional[Callable[[bytes], Any]] = None,
+        _registered_method: bool = False,
+    ) -> grpc.UnaryStreamMultiCallable:
+        return self._channel.unary_stream(
+            method,
+            request_serializer=request_serializer,
+            response_deserializer=response_deserializer,
+        )
+
+    def unary_unary(self, *args: Any, **kwargs: Any) -> grpc.UnaryUnaryMultiCallable:
+        return self._channel.unary_unary(*args, **kwargs)
+
+    def stream_unary(self, *args: Any, **kwargs: Any) -> grpc.StreamUnaryMultiCallable:
+        return self._channel.stream_unary(*args, **kwargs)
+
+    def stream_stream(self, *args: Any, **kwargs: Any) -> grpc.StreamStreamMultiCallable:
+        return self._channel.stream_stream(*args, **kwargs)
+
+    def subscribe(
+        self, callback: Callable[[grpc.ChannelConnectivity], None], try_to_connect: bool = False
+    ) -> None:
+        self._channel.subscribe(callback, try_to_connect=try_to_connect)
+
+    def unsubscribe(self, callback: Callable[[grpc.ChannelConnectivity], None]) -> None:
+        self._channel.unsubscribe(callback)
+
+    def close(self) -> None:
+        self._channel.close()
+
+    def __enter__(self) -> '_UnregisteredStreamsChannel':
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+class _ReportRetryScheduler:
+    """Runs report retries once their delay has passed, without a thread waiting for each.
+
+    One timer thread waits for the retry that is due next, and the retries run on a pool of
+    their own. A report that keeps failing then holds no thread of the work pools while it
+    waits, and only holds a thread of this pool while an attempt is in flight.
+    """
+
+    def __init__(
+        self, max_workers: int, logger: logging.Logger, worker_stopped: Callable[[], bool]
+    ) -> None:
+        self._max_workers = max_workers
+        self._logger = logger
+        self._worker_stopped = worker_stopped
+        self._condition = threading.Condition()
+        self._due: list[tuple[float, int, Callable[[], None]]] = []
+        self._sequence = itertools.count()
+        self._timer: Thread | None = None
+        self._pool: ThreadPoolExecutor | None = None
+        self._stopping = False
+
+    def call_later(self, delay: float, retry: Callable[[], None]) -> None:
+        """Runs ``retry`` on the retry pool once ``delay`` seconds have passed.
+
+        While the scheduler stops, or once the worker has stopped, ``retry`` runs at once on
+        the calling thread instead, and gives up.
+        """
+        with self._condition:
+            # Gotcha: checked under the lock, which stop() takes only after the worker's stop
+            # began, so a retry either is in the queue that stop() runs, or sees the stop here.
+            if not self._stopping and not self._worker_stopped():
+                due_at = time.monotonic() + delay
+                heapq.heappush(self._due, (due_at, next(self._sequence), retry))
+                self._start_timer()
+                self._condition.notify()
+                return
+        self._run(retry)
+
+    def stop(self) -> None:
+        """Runs every retry that still waits at once, so that each sees the worker stop.
+
+        Waits for the retries that run to finish. The scheduler starts again on the next
+        ``call_later``.
+        """
+        with self._condition:
+            self._stopping = True
+            timer = self._timer
+            pool = self._pool
+            self._condition.notify()
+        if timer is not None:
+            timer.join(_REPORT_RETRY_TIMER_STOP_TIMEOUT)
+            if timer.is_alive():
+                self._logger.warning('The report retry timer did not stop in time')
+        if pool is not None:
+            pool.shutdown(wait=True)
+        with self._condition:
+            self._timer = None
+            self._pool = None
+            self._stopping = False
+
+    def _start_timer(self) -> None:
+        """Starts the timer thread and the retry pool, if they do not run yet."""
+        if self._timer is not None:
+            return
+        pool = ThreadPoolExecutor(
+            max_workers=self._max_workers, thread_name_prefix='DurableTask-ReportRetry'
+        )
+        timer = Thread(
+            target=self._run_timer,
+            args=(pool,),
+            name='DurableTask-ReportRetryTimer',
+            daemon=True,
+        )
+        self._pool = pool
+        self._timer = timer
+        timer.start()
+
+    def _run_timer(self, pool: ThreadPoolExecutor) -> None:
+        while True:
+            with self._condition:
+                retry = self._wait_for_due()
+            if retry is None:
+                return
+            try:
+                pool.submit(self._run, retry)
+            except RuntimeError:
+                # stop() gave up waiting for this timer and shut its pool down.
+                self._run(retry)
+
+    def _wait_for_due(self) -> Callable[[], None] | None:
+        """Waits for the next retry that is due, or for any retry once stopping.
+
+        Returns:
+            The retry, or None once the scheduler stops and no retry is left.
+        """
+        while True:
+            if not self._due:
+                if self._stopping:
+                    return None
+                self._condition.wait(_REPORT_RETRY_TIMER_IDLE_WAIT)
+                continue
+            wait = self._due[0][0] - time.monotonic()
+            if wait <= 0 or self._stopping:
+                return heapq.heappop(self._due)[2]
+            self._condition.wait(wait)
+
+    def _run(self, retry: Callable[[], None]) -> None:
+        try:
+            retry()
+        except Exception as retry_error:
+            self._logger.exception(f'A report retry failed: {retry_error}')
 
 
 @dataclass
@@ -368,17 +543,40 @@ class _StreamTeardown:
         self._worker = worker
         self._stream = stream
         self._opened_at = worker._report_clock()
+        # The run loop resets the history cache when the stream ends, for the next stream.
+        self.history_cache_generation = worker._history_cache.generation()
         self._work_cancelled = False
+        self._finished = False
+        self._finished_before_stop = False
         self._activity_tasks: set[asyncio.Task] = set()
 
     def stream_ended(self) -> bool:
-        """Whether the stream was torn down or is no longer the worker's stream.
+        """Whether the stream ended, was torn down or is no longer the worker's stream.
 
         The sidecar runs the work it sent on a stream again once that stream ends.
         """
         torn_down = self._worker._stream_torn_down is self._stream
         superseded = self._worker._response_stream is not self._stream
-        return torn_down or superseded or self._work_cancelled
+        return torn_down or superseded or self._finished or self._work_cancelled
+
+    def ended_before_stop(self) -> bool:
+        """Whether the stream ended other than by stop(): torn down, dropped, or by the sidecar.
+
+        stop() ends the stream only by closing the channel, once the results still being sent
+        are out, so the sidecar still waits for those. The work of a stream that ended in any
+        other way, before or while the worker stops, runs again instead.
+        """
+        torn_down = self._worker._stream_torn_down is self._stream
+        return torn_down or self._finished_before_stop or self._work_cancelled
+
+    def mark_finished(self) -> None:
+        """Records that the reader saw the stream end, before the run loop gets to it."""
+        self._finished = True
+        # stop() stops handing out the stub before it closes the channel, so a stream that ends
+        # while the stub is still handed out was not ended by stop().
+        if self._worker._stub is not None:
+            self._finished_before_stop = True
+        self._worker._stream_finished = self._stream
 
     def work_cancelled(self) -> bool:
         """Whether ``cancel_work`` ran: the sidecar runs the work of the stream again."""
@@ -505,6 +703,13 @@ class _WorkflowHistoryCache:
         self._lock = threading.Lock()
         self._entries: dict[str, _CachedHistory] = {}
         self._total_bytes = 0
+        # Counts the resets, so that a write meant for the cache of an earlier stream is dropped.
+        self._generation = 0
+
+    def generation(self) -> int:
+        """Returns the cache's generation, which each reset moves on."""
+        with self._lock:
+            return self._generation
 
     def get(self, instance_id: str) -> Optional[list[pb.HistoryEvent]]:
         """Returns an instance's cached committed history, refreshing its TTL."""
@@ -515,10 +720,21 @@ class _WorkflowHistoryCache:
             entry.last_access = self._clock()
             return entry.events
 
-    def put(self, instance_id: str, events: list[pb.HistoryEvent]) -> None:
-        """Caches an instance's committed history, evicting LRU entries to stay in bounds."""
+    def put(
+        self, instance_id: str, events: list[pb.HistoryEvent], generation: int | None = None
+    ) -> None:
+        """Caches an instance's committed history, evicting LRU entries to stay in bounds.
+
+        Args:
+            instance_id: The instance the history is of.
+            events: The committed history.
+            generation: The generation the history was read in, if the write is dropped once
+                the cache has been reset since.
+        """
         num_bytes = sum(event.ByteSize() for event in events)
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             existing = self._entries.get(instance_id)
             if existing is not None:
                 self._total_bytes -= existing.num_bytes
@@ -526,9 +742,17 @@ class _WorkflowHistoryCache:
             self._total_bytes += num_bytes
             self._evict_to_fit(instance_id)
 
-    def delete(self, instance_id: str) -> None:
-        """Drops an instance's cached history (e.g. once it completes)."""
+    def delete(self, instance_id: str, generation: int | None = None) -> None:
+        """Drops an instance's cached history (e.g. once it completes).
+
+        Args:
+            instance_id: The instance whose history is dropped.
+            generation: The generation the drop is meant for, if it is skipped once the cache
+                has been reset since.
+        """
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             self._remove(instance_id)
 
     def reset(self) -> None:
@@ -536,6 +760,7 @@ class _WorkflowHistoryCache:
         with self._lock:
             self._entries.clear()
             self._total_bytes = 0
+            self._generation += 1
 
     def sweep_expired(self) -> None:
         """Evicts entries whose last turn was longer ago than the TTL."""
@@ -712,10 +937,6 @@ class TaskHubGrpcWorker:
         self._stream_torn_down: object = None
         # The stream that its reader saw end, which needs no ending when it is dropped.
         self._stream_finished: object = None
-        # When the reader began the first read of a stream that starts its call at that read,
-        # until the read has returned.
-        self._stream_start_began_at: float | None = None
-        self._stream_starting: object = None
         # Streams torn down in a row without one that stayed open, and the delay that the
         # last of them puts before the next reconnect.
         self._teardowns_in_a_row = 0
@@ -738,6 +959,11 @@ class TaskHubGrpcWorker:
             self._interceptors = None
 
         self._async_worker_manager = _AsyncWorkerManager(self._concurrency_options, self._logger)
+        self._report_retries = _ReportRetryScheduler(
+            self._concurrency_options.maximum_thread_pool_workers,
+            self._logger,
+            lambda: self._shutdown.is_set(),
+        )
         self._activity_executor = _ActivityExecutor(self._logger)
 
         self._disable_stateful_history = disable_stateful_history
@@ -999,6 +1225,7 @@ class TaskHubGrpcWorker:
                 def stream_reader(
                     stream: Iterator[pb.WorkItem] | None,
                     work_item_queue: queue.Queue[pb.WorkItem | Exception | None],
+                    stream_teardown: _StreamTeardown,
                 ) -> None:
                     try:
                         if stream is None:
@@ -1020,22 +1247,18 @@ class TaskHubGrpcWorker:
                                 # There is no way to interrupt this blocking call in Python gRPC. When shutdown is
                                 # initiated, the channel closure propagates to this call, which can take several seconds.
                                 # The thread will exit once gRPC raises grpc.RpcError with StatusCode.CANCELLED.
-                                try:
-                                    work_item = next(stream)
-                                finally:
-                                    if first_read:
-                                        first_read = False
-                                        self._settle_stream_read(stream)
+                                first_read = False
+                                work_item = next(stream)
                                 # Check shutdown again after getting item (in case shutdown happened during next())
                                 if self._shutdown.is_set():
                                     break
                                 work_item_queue.put(work_item)
                             except StopIteration:
                                 # stream ended naturally
-                                self._stream_finished = stream
+                                stream_teardown.mark_finished()
                                 break
                             except grpc.RpcError as rpc_error:
-                                self._stream_finished = stream
+                                stream_teardown.mark_finished()
                                 # Check if this is due to shutdown/cancellation
                                 if (
                                     self._shutdown.is_set()
@@ -1055,7 +1278,9 @@ class TaskHubGrpcWorker:
                                 )
                                 break
                             except Exception as stream_error:
-                                self._stream_finished = stream
+                                # Not marked finished: an error of the stream's own, such as
+                                # one from an interceptor's wrapper or a work item that does
+                                # not parse, may leave its call open, so the run loop ends it.
                                 # Check if this is due to shutdown
                                 if self._shutdown.is_set():
                                     self._logger.debug(
@@ -1095,7 +1320,7 @@ class TaskHubGrpcWorker:
                 # block shutdown until they complete, ensuring all resources are properly closed.
                 current_reader_thread = threading.Thread(
                     target=stream_reader,
-                    args=(self._response_stream, work_item_queue),
+                    args=(self._response_stream, work_item_queue, teardown_stream),
                     daemon=False,
                     name='StreamReader',
                 )
@@ -1206,31 +1431,10 @@ class TaskHubGrpcWorker:
                     )
                 else:
                     self._logger.warning(f'gRPC error ({error_code}): {error_detail}')
-            except RuntimeError as ex:
-                await self._cancel_keepalive(keepalive_task)
-                # RuntimeError often indicates asyncio loop issues (e.g., "cannot schedule new futures after shutdown")
-                # Check shutdown state first
-                if self._shutdown.is_set():
-                    self._logger.debug(
-                        f'Shutdown detected during RuntimeError handling, exiting: {ex}'
-                    )
-                    break
-                # Check if async worker manager is shut down or loop is closed
-                try:
-                    loop = asyncio.get_running_loop()
-                    if self._async_worker_manager._shutdown or loop.is_closed():
-                        self._logger.debug(
-                            f'Async worker manager shut down or loop closed, exiting: {ex}'
-                        )
-                        break
-                except RuntimeError:
-                    # No event loop running, treat as shutdown
-                    self._logger.debug(f'No event loop running, exiting: {ex}')
-                    break
-                # If we can't get the loop or it's in a bad state, and we got a RuntimeError,
-                # it's likely shutdown-related. Break to prevent infinite retries.
-                break
             except Exception as ex:
+                # Gotcha: a RuntimeError lands here too, such as one an interceptor raises while
+                # reading the stream. Only a shutdown ends the loop; anything else closes the
+                # stream and reconnects, or the worker would stop getting work unnoticed.
                 await self._cancel_keepalive(keepalive_task)
                 if self._shutdown.is_set():
                     self._logger.debug(
@@ -1274,7 +1478,7 @@ class TaskHubGrpcWorker:
         channel = shared.get_grpc_channel(
             self._host_address, self._secure_channel, self._interceptors, options=options
         )
-        stub = stubs.TaskHubSidecarServiceStub(channel)
+        stub = stubs.TaskHubSidecarServiceStub(_UnregisteredStreamsChannel(channel))
         with self._connection_lock:
             self._channel = channel
             self._stub = stub
@@ -1390,19 +1594,14 @@ class TaskHubGrpcWorker:
 
         For a work-item stream that cannot be cancelled: closing its channel is then the only
         way to end it. Results are reported on the new channel from here on. The old channel is
-        closed once the calls in flight on it have finished, as a call started on a closed
-        channel can crash the process (see ``_close_channel``).
+        closed once the calls in flight on it have finished, as closing it under a holder that
+        starts another call can crash the process (see ``_close_channel``).
 
         Returns:
             Whether the channel was replaced: not for a stream that is superseded or already
             torn down, nor while the worker stops.
         """
         with self._connection_lock:
-            if self._stream_starting is stream:
-                self._connection_lock.wait_for(
-                    lambda: self._stream_starting is not stream,
-                    timeout=self._stream_start_wait(),
-                )
             channel = self._channel
             stub = self._stub
             stream_is_current = self._response_stream is stream
@@ -1432,7 +1631,9 @@ class TaskHubGrpcWorker:
         interceptors: registering the method touches the freed native channel and the process
         dies with SIGSEGV. Every call the worker makes holds the channel through
         ``_sidecar_stub``, which stops handing out the stub here, so once the count reaches
-        zero no call can start on the channel after the close.
+        zero no call can start on the channel after the close. The one exception, a work-item
+        stream that starts its call at its first read, is not registered, so a start after the
+        close fails without a crash (``_UnregisteredStreamsChannel``).
 
         Gotcha: there is deliberately no timeout. Closing early could land between two calls a
         holder makes, such as a result and its oversized-result fallback, and the second would
@@ -1443,48 +1644,20 @@ class TaskHubGrpcWorker:
             self._channel = None
             self._stub = None
             self._connection_lock.wait_for(lambda: self._calls_in_flight == 0)
-            self._connection_lock.wait_for(
-                lambda: self._stream_start_began_at is None, timeout=self._stream_start_wait()
-            )
         if channel is not None:
             channel.close()
 
     def _begin_stream_read(self, stream: object) -> bool:
         """Says whether the reader may make the first read of ``stream``.
 
-        Gotcha: a stream without cancel() is a generator that starts its call at this read,
-        after the block that opened it has released the channel. grpcio crashes the process
-        on a call started on a closed channel (see ``_close_channel``), so the read is refused
-        once the channel is closing or the stream is no longer the worker's, and the close of
-        its channel (by ``_close_channel`` or ``_replace_channel``) waits for a read that has
-        begun.
+        A stream without cancel() starts its call at this read. Once its channel is closing, or
+        the stream is no longer the worker's (dropped or torn down, its channel may be closed),
+        the read could only fail, so it is not made.
         """
         with self._connection_lock:
             if self._stub is None:
                 return False
-            # A dropped or torn down stream may run on a channel that is already closed.
-            if self._response_stream is not stream or self._stream_torn_down is stream:
-                return False
-            if not hasattr(stream, 'cancel'):
-                self._stream_starting = stream
-                self._stream_start_began_at = time.monotonic()
-            return True
-
-    def _settle_stream_read(self, stream: object) -> None:
-        """Records that the first read of ``stream`` returned, so its call has started."""
-        with self._connection_lock:
-            if self._stream_starting is not stream:
-                return
-            self._stream_starting = None
-            self._stream_start_began_at = None
-            self._connection_lock.notify_all()
-
-    def _stream_start_wait(self) -> float:
-        """How long a close still has to wait for a first read that is starting its call."""
-        began_at = self._stream_start_began_at
-        if began_at is None:
-            return 0
-        return max(0.0, began_at + _STREAM_START_GRACE - time.monotonic())
+            return self._response_stream is stream and self._stream_torn_down is not stream
 
     def _drain_calls(self, timeout: float) -> None:
         """Waits up to ``timeout`` seconds for no call to be in flight on the channel."""
@@ -1492,9 +1665,14 @@ class TaskHubGrpcWorker:
             self._connection_lock.wait_for(lambda: self._calls_in_flight == 0, timeout=timeout)
 
     def _send_result(
-        self, send: Callable[[stubs.TaskHubSidecarServiceStub], None], what: str
+        self, send: Callable[[stubs.TaskHubSidecarServiceStub], _ReportSteps], what: str
     ) -> None:
-        """Calls ``send`` with the worker's stub, unless the worker has closed its channel."""
+        """Sends a result with the worker's stub, unless the worker has closed its channel.
+
+        The first attempt is made on the calling thread. A report that has to be sent again
+        waits for its retry on ``_report_retries``, so that a report that keeps failing holds
+        no thread of the work pools for its retry budget.
+        """
         with self._sidecar_stub() as stub:
             if stub is None:
                 self._logger.warning(
@@ -1502,7 +1680,38 @@ class TaskHubGrpcWorker:
                     'The sidecar will re-dispatch this work item.'
                 )
                 return
-            send(stub)
+            report_steps = send(stub)
+            self._advance_report(report_steps, stub, what)
+
+    def _advance_report(
+        self, report_steps: _ReportSteps, stub: stubs.TaskHubSidecarServiceStub, what: str
+    ) -> None:
+        """Runs a report up to its next retry delay, and schedules the attempt after it."""
+        retry_delay = next(report_steps, None)
+        if retry_delay is None:
+            return
+        retry = functools.partial(self._resume_report, report_steps, stub, what)
+        self._report_retries.call_later(retry_delay, retry)
+
+    def _resume_report(
+        self,
+        report_steps: _ReportSteps,
+        stub_reported_on: stubs.TaskHubSidecarServiceStub,
+        what: str,
+    ) -> None:
+        """Makes the next attempt of a report whose retry delay has passed."""
+        with self._sidecar_stub() as stub:
+            # Gotcha: a call started on a closed channel crashes the process (see
+            # _close_channel), so a report is not resumed once the channel it was sent on has
+            # been replaced or closed. Its stream has ended with it, or the worker stops.
+            if stub is not stub_reported_on:
+                report_steps.close()
+                self._logger.warning(
+                    f'Not retrying {what}: the channel it was sent on has closed, so the '
+                    'sidecar will re-dispatch this work item.'
+                )
+                return
+            self._advance_report(report_steps, stub, what)
 
     def stop(self):
         """Stops the worker and waits for any pending work items to complete."""
@@ -1513,6 +1722,8 @@ class TaskHubGrpcWorker:
 
         self._logger.info('Stopping gRPC worker...')
         self._shutdown.set()
+        # Retries that wait for their delay give up at once, as the worker ends the stream.
+        self._report_retries.stop()
         # Results that are being sent, or that become ready now, still go out on the channel.
         self._drain_calls(_STOP_DRAIN_TIMEOUT)
         # Closing the channel is what ends the work-item stream: through an interceptor, the
@@ -1544,7 +1755,7 @@ class TaskHubGrpcWorker:
         retries: bool = True,
         aborted_is_redispatched: bool = False,
         first_sent_at: float | None = None,
-    ) -> None:
+    ) -> _ReportSteps:
         """Reports a result to the sidecar, so that a failed report never strands the workflow.
 
         The sidecar that dispatched a work item waits for its result for as long as the stream
@@ -1569,6 +1780,10 @@ class TaskHubGrpcWorker:
             first_sent_at: When the work's result was first sent, on ``_report_clock``, if
                 before this report (a failure reported in place of a rejected result). The
                 stream counts as working only until then. Defaults to this report's start.
+
+        Yields:
+            Each delay, in seconds, to wait before the next attempt. The caller waits it out,
+            off the thread that made the attempt (``_send_result``).
 
         Raises:
             ResultTooLarge: gRPC refused the result for its size.
@@ -1596,7 +1811,7 @@ class TaskHubGrpcWorker:
                 f'Could not deliver {what} (attempt {attempt}), retrying in {delay:.2f}s, '
                 f'{time_left:.1f}s before the work-item stream is reset: {error}'
             )
-            self._shutdown.wait(delay)
+            yield delay
             if self._report_left_to_the_sidecar(what, error, teardown_stream):
                 return
             # Gotcha: the wait can overrun its delay, on a busy host or one that slept.
@@ -1712,7 +1927,11 @@ class TaskHubGrpcWorker:
         return list(response.events)
 
     def _update_history_cache(
-        self, instance_id: str, committed_history: list[pb.HistoryEvent], actions
+        self,
+        instance_id: str,
+        committed_history: list[pb.HistoryEvent],
+        actions,
+        cache_generation: int | None = None,
     ) -> None:
         """Refreshes the per-stream history cache after a turn.
 
@@ -1721,14 +1940,19 @@ class TaskHubGrpcWorker:
         completeWorkflow action whatever its status (completed/failed/terminated/
         continued-as-new); a terminateWorkflow action targets a different instance and is
         deliberately not treated as a reset.
+
+        Gotcha: a turn that outlives its stream would write into the cache the run loop reset
+        for the next stream, which starts cold, and that stream would replay a history it never
+        sent. ``cache_generation`` is the generation of the turn's stream: the update is dropped
+        once the cache has been reset since.
         """
         if self._disable_stateful_history:
             return
         ended = any(a.WhichOneof('workflowActionType') == 'completeWorkflow' for a in actions)
         if ended:
-            self._history_cache.delete(instance_id)
+            self._history_cache.delete(instance_id, cache_generation)
             return
-        self._history_cache.put(instance_id, committed_history)
+        self._history_cache.put(instance_id, committed_history, cache_generation)
 
     def _execute_orchestrator(
         self,
@@ -1753,7 +1977,12 @@ class TaskHubGrpcWorker:
             result = executor.execute(
                 req.instanceId, old_events, req.newEvents, propagated_history=propagated
             )
-            self._update_history_cache(req.instanceId, old_events, result.actions)
+            self._update_history_cache(
+                req.instanceId,
+                old_events,
+                result.actions,
+                teardown_stream.history_cache_generation,
+            )
 
             version = None
             if result.version_name:
@@ -1796,8 +2025,8 @@ class TaskHubGrpcWorker:
 
         # Gotcha: the sidecar runs a turn again once its stream has ended, and one that sends
         # no completion token matches reports by instance only. This report could then be
-        # taken for the next turn, so it is not sent. stop() ends no stream before the send.
-        turn_rerun_elsewhere = teardown_stream.stream_ended() and not self._shutdown.is_set()
+        # taken for the next turn, so it is not sent. A stream that stop() ends still waits.
+        turn_rerun_elsewhere = teardown_stream.ended_before_stop()
         if turn_rerun_elsewhere and not completionToken:
             self._logger.warning(
                 f"Not reporting the turn of instance '{req.instanceId}': its work-item stream "
@@ -1818,9 +2047,13 @@ class TaskHubGrpcWorker:
         res: pb.WorkflowResponse,
         completionToken,
         teardown_stream: _StreamTeardown,
-    ):
+    ) -> _ReportSteps:
         """Send an orchestrator response, falling back to a failure response when the
-        sidecar will never accept the response (too large, or rejected as invalid)."""
+        sidecar will never accept the response (too large, or rejected as invalid).
+
+        Yields:
+            Each delay to wait before the next attempt (see ``_report_with_retry``).
+        """
         what = f"orchestrator response for '{req.instanceId}'"
 
         def report(response: pb.WorkflowResponse, timeout: float) -> None:
@@ -1832,8 +2065,8 @@ class TaskHubGrpcWorker:
         retries = bool(completionToken)
         first_sent_at = self._report_clock()
 
-        def report_turn(response: pb.WorkflowResponse, what_reported: str) -> None:
-            self._report_with_retry(
+        def report_turn(response: pb.WorkflowResponse, what_reported: str) -> _ReportSteps:
+            return self._report_with_retry(
                 lambda timeout: report(response, timeout),
                 what_reported,
                 teardown_stream,
@@ -1843,7 +2076,7 @@ class TaskHubGrpcWorker:
             )
 
         try:
-            report_turn(res, what)
+            yield from report_turn(res, what)
         except _UnreportableResult as unreportable:
             self._logger.error(f'{unreportable}. Failing the orchestration task.')
             failure_action = ph.new_complete_workflow_action(
@@ -1858,7 +2091,7 @@ class TaskHubGrpcWorker:
                 completionToken=completionToken,
             )
             try:
-                report_turn(failure_res, f'failure {what}')
+                yield from report_turn(failure_res, f'failure {what}')
             except Exception as ex:
                 self._logger.exception(
                     f"Failed to deliver orchestrator failure response for '{req.instanceId}': "
@@ -1924,9 +2157,13 @@ class TaskHubGrpcWorker:
         completion_token,
         instance_id: str,
         teardown_stream: _StreamTeardown,
-    ):
+    ) -> _ReportSteps:
         """Send an activity response, falling back to a failure response when the
-        sidecar will never accept the result (too large, or rejected as invalid)."""
+        sidecar will never accept the result (too large, or rejected as invalid).
+
+        Yields:
+            Each delay to wait before the next attempt (see ``_report_with_retry``).
+        """
         what = (
             f"activity response for '{req.name}#{req.taskId}' of orchestration ID '{instance_id}'"
         )
@@ -1941,7 +2178,7 @@ class TaskHubGrpcWorker:
         retries = bool(completion_token)
         first_sent_at = self._report_clock()
         try:
-            self._report_with_retry(
+            yield from self._report_with_retry(
                 lambda timeout: report(res, timeout),
                 what,
                 teardown_stream,
@@ -1954,7 +2191,7 @@ class TaskHubGrpcWorker:
                 req, instance_id, unreportable, completion_token
             )
             try:
-                self._report_with_retry(
+                yield from self._report_with_retry(
                     lambda timeout: report(failure_res, timeout),
                     f'failure {what}',
                     teardown_stream,
@@ -1980,8 +2217,8 @@ class TaskHubGrpcWorker:
         # Gotcha: the sidecar runs an activity again once its stream has ended, and one that
         # sends no completion token matches reports by instance and task ID only, which a
         # workflow that continues as new uses again. This report could then complete the next
-        # generation's activity, so it is not sent. stop() ends no stream before the send.
-        activity_rerun_elsewhere = teardown_stream.stream_ended() and not self._shutdown.is_set()
+        # generation's activity, so it is not sent. A stream that stop() ends still waits.
+        activity_rerun_elsewhere = teardown_stream.ended_before_stop()
         if activity_rerun_elsewhere and not completion_token:
             self._logger.warning(
                 f"Not reporting activity '{req.name}#{req.taskId}' of orchestration ID "
