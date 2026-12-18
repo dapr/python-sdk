@@ -19,7 +19,7 @@ EXPECTED_COMMON = [
 def cleanup_crypto_outputs():
     """Clean up output files written by the crypto example on teardown.
 
-    Example RSA and AES keys are in ``examples/crypto/keys/``.
+    The example AES key is in ``examples/crypto/keys/``.
     """
     yield
     (CRYPTO_DIR / 'encrypted.out').unlink(missing_ok=True)
