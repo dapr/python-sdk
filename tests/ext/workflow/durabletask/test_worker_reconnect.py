@@ -13,6 +13,7 @@
 """How the worker behaves when its connection to the sidecar drops and comes back."""
 
 import asyncio
+import contextlib
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -29,6 +30,7 @@ from dapr.ext.workflow._durabletask.worker import (
     _CONNECT_HELLO_STEP_TIMEOUT,
     _MAX_RECONNECT_BACKOFF_MS,
     _RESULT_SEND_TIMEOUT,
+    ConcurrencyOptions,
     TaskHubGrpcWorker,
 )
 
@@ -142,20 +144,53 @@ class _SidecarStub:
 
 
 @contextmanager
-def _running(worker: TaskHubGrpcWorker, stub: _SidecarStub) -> Iterator[MagicMock]:
-    """Runs ``worker`` against ``stub``, yielding the patched channel factory."""
+def _running(
+    worker: TaskHubGrpcWorker, stub: _SidecarStub, reconnect_delay: float = 0.01
+) -> Iterator[MagicMock]:
+    """Runs ``worker`` against ``stub``, yielding the patched channel factory.
+
+    ``reconnect_delay`` is the first wait before reconnecting after a stream that ended early.
+    """
     with (
         patch('dapr.ext.workflow._durabletask.worker.shared.get_grpc_channel') as get_channel,
         patch(
             'dapr.ext.workflow._durabletask.worker.stubs.TaskHubSidecarServiceStub',
             return_value=stub,
         ),
+        patch('dapr.ext.workflow._durabletask.worker._TEARDOWN_RECONNECT_DELAY', reconnect_delay),
     ):
         worker.start()
         try:
             yield get_channel
         finally:
             worker.stop()
+
+
+@contextmanager
+def _running_without_waiting(
+    worker: TaskHubGrpcWorker, stub: _SidecarStub, reconnect_delay: float
+) -> Iterator[None]:
+    """Runs ``worker`` against ``stub`` without waiting for a stream to open, as none may."""
+    with (
+        patch('dapr.ext.workflow._durabletask.worker.shared.get_grpc_channel'),
+        patch(
+            'dapr.ext.workflow._durabletask.worker.stubs.TaskHubSidecarServiceStub',
+            return_value=stub,
+        ),
+        patch('dapr.ext.workflow._durabletask.worker._TEARDOWN_RECONNECT_DELAY', reconnect_delay),
+    ):
+        starter = threading.Thread(target=lambda: _start_ignoring_errors(worker))
+        starter.start()
+        try:
+            yield
+        finally:
+            worker.stop()
+            starter.join(5)
+
+
+def _start_ignoring_errors(worker: TaskHubGrpcWorker) -> None:
+    with contextlib.suppress(Exception):
+        worker.start()
 
 
 def _worker() -> TaskHubGrpcWorker:
@@ -245,6 +280,74 @@ def test_stream_that_breaks_is_reopened_on_the_one_channel() -> None:
     get_channel.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    'code',
+    [
+        grpc.StatusCode.UNKNOWN,
+        grpc.StatusCode.FAILED_PRECONDITION,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+    ],
+)
+def test_stream_that_ends_with_a_non_connection_status_starts_the_next_stream_cold(
+    code: grpc.StatusCode,
+) -> None:
+    """The sidecar drops a stream's warm history when the stream ends, whatever its status."""
+    worker = _worker()
+    stub = _SidecarStub(worker, stream_errors=[_RpcError(code)])
+    history_cache = worker._history_cache
+
+    with (
+        patch.object(history_cache, 'reset', wraps=history_cache.reset) as reset_cache,
+        _running(worker, stub),
+    ):
+        assert _wait_until(lambda: stub.streams_opened == 2), 'ended stream was not reopened'
+        reset_cache.assert_called()
+
+
+def test_sidecar_that_ends_every_stream_at_once_is_not_reconnected_to_in_a_loop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A sidecar that is not ready for work yet can end each stream as soon as it opens."""
+    worker = _worker()
+    stub = _SidecarStub(worker, stream_errors=[_RpcError(grpc.StatusCode.UNKNOWN)] * 1000)
+
+    with _running(worker, stub, reconnect_delay=0.2):
+        # Reconnects after about 0.2s, then 0.4s more, then 0.8s more, with jitter.
+        assert _wait_until(lambda: stub.streams_opened >= 2), 'the stream was not reopened'
+        time.sleep(1.0)
+        streams_opened = stub.streams_opened
+
+    assert streams_opened <= 4, f'{streams_opened} streams opened in about 1s'
+    assert 'before reconnecting' in caplog.text
+
+
+@pytest.mark.parametrize(
+    'open_error',
+    [
+        _RpcError(grpc.StatusCode.UNAVAILABLE),
+        _RpcError(grpc.StatusCode.FAILED_PRECONDITION),
+        ValueError('refused by an interceptor'),
+    ],
+    ids=['connection error', 'other gRPC error', 'other error'],
+)
+def test_stream_that_fails_to_open_every_time_is_not_retried_in_a_loop(
+    open_error: Exception,
+) -> None:
+    """A stream that fails to open ends before it starts, as a short-lived stream does."""
+    worker = _worker()
+    open_errors = [open_error] * 1000
+    stub = _SidecarStub(worker, open_errors=open_errors)
+
+    with _running_without_waiting(worker, stub, reconnect_delay=0.2):
+        # Retries after about 0.2s, then 0.4s more, then 0.8s more, with jitter.
+        assert _wait_until(lambda: len(stub._open_errors) <= 998), 'the open was not retried'
+        time.sleep(1.0)
+        opens_failed = 1000 - len(stub._open_errors)
+
+    assert opens_failed <= 4, f'{opens_failed} opens failed in about 1s'
+
+
 def test_stream_that_fails_to_open_is_retried_on_the_one_channel() -> None:
     worker = _worker()
     stub = _SidecarStub(worker, open_errors=[_RpcError(grpc.StatusCode.UNAVAILABLE)])
@@ -294,9 +397,12 @@ def test_worker_is_not_ready_while_its_stream_is_down() -> None:
 class _SlowWork:
     """A registered activity or workflow that runs until the test releases it."""
 
-    def __init__(self, worker: TaskHubGrpcWorker, kind: str) -> None:
+    def __init__(
+        self, worker: TaskHubGrpcWorker, kind: str, name: str = 'run', token: str = 'token'
+    ) -> None:
         self.started = threading.Event()
         self.release = threading.Event()
+        self.cancelled = threading.Event()
 
         def run(_ctx: object, _input: object) -> str:
             self.started.set()
@@ -305,24 +411,32 @@ class _SlowWork:
 
         async def run_async(_ctx: object, _input: object) -> str:
             self.started.set()
-            while not self.release.is_set():
-                await asyncio.sleep(0.01)
+            try:
+                while not self.release.is_set():
+                    await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                raise
             return 'done'
+
+        run.__name__ = name
+        run_async.__name__ = name
 
         if kind == 'workflow':
             name = worker.add_orchestrator(run)
             started = ph.new_execution_started_event(name, 'instance')
             request = pb.WorkflowRequest(instanceId='instance', newEvents=[started])
-            self.work_item = pb.WorkItem(workflowRequest=request)
+            self.work_item = pb.WorkItem(workflowRequest=request, completionToken=token)
             return
         name = worker.add_activity(run_async if kind == 'async activity' else run)
         instance = pb.WorkflowInstance(instanceId='instance')
         activity_request = pb.ActivityRequest(name=name, taskId=1, workflowInstance=instance)
-        self.work_item = pb.WorkItem(activityRequest=activity_request)
+        self.work_item = pb.WorkItem(activityRequest=activity_request, completionToken=token)
 
 
-@pytest.mark.parametrize('kind', ['activity', 'async activity', 'workflow'])
+@pytest.mark.parametrize('kind', ['activity', 'workflow'])
 def test_result_that_outlives_its_stream_is_still_delivered(kind: str) -> None:
+    """Work that runs in a thread cannot be stopped, so its result is still sent."""
     worker = _worker()
     work = _SlowWork(worker, kind)
     stub = _SidecarStub(worker, work_items=[work.work_item])
@@ -336,6 +450,151 @@ def test_result_that_outlives_its_stream_is_still_delivered(kind: str) -> None:
         assert stub.result_received.wait(5), 'result was not delivered'
 
     assert len(stub.results) == 1
+
+
+def test_async_activity_is_cancelled_when_its_stream_closes() -> None:
+    """The sidecar runs the work of a closed stream again, so it must not run twice at once."""
+    worker = _worker()
+    work = _SlowWork(worker, 'async activity')
+    stub = _SidecarStub(worker, work_items=[work.work_item])
+
+    with _running(worker, stub):
+        assert work.started.wait(5)
+        stub.end_stream()
+        assert _wait_until(lambda: stub.streams_opened == 2)
+        assert _wait_until(lambda: work.cancelled.is_set()), 'the activity still runs'
+
+        work.release.set()
+        assert not stub.result_received.wait(0.3)
+
+    assert stub.results == []
+
+
+def test_async_activity_that_raises_cancelled_error_itself_is_reported_as_failed() -> None:
+    """Only a cancellation the worker made may end an activity without a report."""
+    worker = _worker()
+
+    async def gives_up(_ctx: object, _input: object) -> str:
+        raise asyncio.CancelledError('the inner call was cancelled')
+
+    name = worker.add_activity(gives_up)
+    instance = pb.WorkflowInstance(instanceId='instance')
+    activity_request = pb.ActivityRequest(name=name, taskId=1, workflowInstance=instance)
+    stub = _SidecarStub(worker, work_items=[pb.WorkItem(activityRequest=activity_request)])
+
+    with _running(worker, stub):
+        assert stub.result_received.wait(5), 'the activity was never reported'
+
+    result = stub.results[0]
+    assert isinstance(result, pb.ActivityResponse)
+    assert result.failureDetails.errorType == 'CancelledError'
+    assert 'the inner call was cancelled' in result.failureDetails.errorMessage
+
+
+@pytest.mark.parametrize('outcome', ['returns', 'raises'])
+def test_async_activity_that_swallows_the_worker_cancellation_is_not_reported(
+    outcome: str,
+) -> None:
+    """The sidecar runs it again, and could take this report for that run."""
+    worker = _worker()
+    started = threading.Event()
+    finished = threading.Event()
+
+    async def cleans_up(_ctx: object, _input: object) -> str:
+        started.set()
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            finished.set()
+            if outcome == 'raises':
+                raise ConnectionError('closed during cleanup') from None
+        return 'partial'
+
+    name = worker.add_activity(cleans_up)
+    instance = pb.WorkflowInstance(instanceId='instance')
+    activity_request = pb.ActivityRequest(name=name, taskId=1, workflowInstance=instance)
+    stub = _SidecarStub(worker, work_items=[pb.WorkItem(activityRequest=activity_request)])
+
+    with _running(worker, stub):
+        assert started.wait(5)
+        stub.end_stream()
+        assert finished.wait(5)
+        assert not stub.result_received.wait(0.5)
+
+    assert stub.results == []
+
+
+def test_async_activity_cancelled_by_the_worker_stopping_is_not_reported() -> None:
+    worker = _worker()
+    work = _SlowWork(worker, 'async activity')
+    stub = _SidecarStub(worker, work_items=[work.work_item])
+
+    with _running(worker, stub):
+        assert work.started.wait(5)
+
+    assert work.cancelled.is_set()
+    assert stub.results == []
+
+
+@pytest.mark.parametrize('kind', ['activity', 'async activity', 'workflow'])
+def test_work_that_has_not_started_when_its_stream_closes_is_not_run(kind: str) -> None:
+    concurrency_options = ConcurrencyOptions(
+        maximum_concurrent_activity_work_items=1,
+        maximum_concurrent_orchestration_work_items=1,
+    )
+    worker = TaskHubGrpcWorker(
+        keepalive_interval=0, stop_timeout=5, concurrency_options=concurrency_options
+    )
+    work_running = _SlowWork(worker, 'workflow' if kind == 'workflow' else 'activity')
+    work_queued = _SlowWork(worker, kind, name='queued')
+    stub = _SidecarStub(worker, work_items=[work_running.work_item, work_queued.work_item])
+
+    with _running(worker, stub):
+        assert work_running.started.wait(5)
+        stub.end_stream()
+        assert _wait_until(lambda: stub.streams_opened == 2)
+
+        work_running.release.set()
+        assert stub.result_received.wait(5)
+        assert not work_queued.started.wait(0.3), 'work of a closed stream was started'
+
+    assert len(stub.results) == 1
+
+
+def test_activity_without_a_token_that_outlives_its_stream_is_not_reported() -> None:
+    """The sidecar runs the activity again, and a workflow that continues as new uses the
+    same task ID again: a late report could complete the next generation's activity."""
+    worker = _worker()
+    work = _SlowWork(worker, 'activity', token='')
+    stub = _SidecarStub(worker, work_items=[work.work_item])
+
+    with _running(worker, stub):
+        assert work.started.wait(5)
+        stub.end_stream()
+        assert _wait_until(lambda: stub.streams_opened == 2)
+
+        work.release.set()
+        assert not stub.result_received.wait(0.5)
+
+    assert stub.results == []
+
+
+def test_workflow_turn_without_a_token_that_outlives_its_stream_is_not_reported() -> None:
+    """The sidecar runs the turn again and matches reports by instance only, so this one
+    could be taken for the next turn."""
+    worker = _worker()
+    work = _SlowWork(worker, 'workflow', token='')
+    stub = _SidecarStub(worker, work_items=[work.work_item])
+
+    with _running(worker, stub):
+        assert work.started.wait(5)
+        stub.end_stream()
+        assert _wait_until(lambda: stub.streams_opened == 2)
+
+        work.release.set()
+        assert not stub.result_received.wait(0.5)
+
+    assert stub.results == []
 
 
 @pytest.mark.parametrize('kind', ['activity', 'workflow'])
@@ -409,7 +668,11 @@ def test_result_is_dropped_once_the_channel_is_closed() -> None:
     worker, _channel, stub = _worker_with_channel()
     worker._close_channel()
 
-    worker._deliver_activity_response(pb.ActivityRequest(), pb.ActivityResponse(), '', 'instance')
+    teardown_stream = MagicMock()
+    teardown_stream.stream_ended.return_value = False
+    worker._deliver_activity_response(
+        pb.ActivityRequest(), pb.ActivityResponse(), '', 'instance', teardown_stream
+    )
 
     stub.CompleteActivityTask.assert_not_called()
     with worker._sidecar_stub() as handed_out:
@@ -475,7 +738,11 @@ def test_result_ready_while_the_worker_stops_is_still_delivered() -> None:
     stopper.start()
     assert _wait_until(worker._shutdown.is_set)
 
-    worker._deliver_activity_response(pb.ActivityRequest(), pb.ActivityResponse(), '', 'instance')
+    teardown_stream = MagicMock()
+    teardown_stream.stream_ended.return_value = False
+    worker._deliver_activity_response(
+        pb.ActivityRequest(), pb.ActivityResponse(), '', 'instance', teardown_stream
+    )
     release.set()
     caller.join(5)
     stopper.join(10)

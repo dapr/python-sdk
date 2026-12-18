@@ -17,6 +17,7 @@ of full vs delta work items with a GetInstanceHistory fallback on a cache miss.
 """
 
 from typing import Union, cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -273,11 +274,8 @@ def test_fetch_failure_tears_down_stream_instead_of_failing_the_workflow():
     stub = _FailingHistoryStub()
     req = pb.WorkflowRequest(instanceId='a', pastEvents=_events(3))
     req.cachedHistory.eventCount = 5
-    teardown_calls = 0
-
-    def teardown_stream() -> None:
-        nonlocal teardown_calls
-        teardown_calls += 1
+    teardown_stream = MagicMock()
+    teardown_stream.stream_ended.return_value = False
 
     _connect(worker, stub)
     worker._execute_orchestrator(
@@ -286,7 +284,7 @@ def test_fetch_failure_tears_down_stream_instead_of_failing_the_workflow():
         teardown_stream,
     )
 
-    assert teardown_calls == 1
+    teardown_stream.assert_called_once()
     assert stub.responses == []  # no response at all, so the sidecar re-dispatches
 
 
