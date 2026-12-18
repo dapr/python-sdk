@@ -178,8 +178,7 @@ class AsyncStagedOperationsTest(_SidecarTestMixin, unittest.IsolatedAsyncioTestC
     async def asyncSetUp(self) -> None:
         self.sidecar, port = self.start_sidecar()
         self.wf_client = AsyncDaprWorkflowClient(host='127.0.0.1', port=port)
-        # The async workflow client has no public close; close its channel directly.
-        self.addAsyncCleanup(self.wf_client._DaprWorkflowClient__obj.aclose)
+        self.addAsyncCleanup(self.wf_client.close)
 
     async def test_each_operation_reports_whether_the_sidecar_staged_it(self) -> None:
         for staged in (True, False):

@@ -23,7 +23,7 @@ from typing import Any, Union
 from unittest import mock
 
 from grpc import StatusCode
-from grpc.aio import AioRpcError
+from grpc.aio import AioRpcError, UsageError
 
 from dapr.conf import settings
 from dapr.ext.workflow._durabletask import client
@@ -210,8 +210,7 @@ class WorkflowClientAioApiTimeoutTest(unittest.IsolatedAsyncioTestCase):
         wf_client = DaprWorkflowClient(
             host='127.0.0.1', port=str(server.port), api_timeout_seconds=0.5
         )
-        # The async workflow client has no public close; close its channel directly.
-        self.addAsyncCleanup(wf_client._DaprWorkflowClient__obj.aclose)
+        self.addAsyncCleanup(wf_client.close)
 
         started_at = time.monotonic()
         with self.assertRaises(AioRpcError) as raised:
@@ -220,6 +219,31 @@ class WorkflowClientAioApiTimeoutTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(StatusCode.DEADLINE_EXCEEDED, raised.exception.code())
         self.assertLess(elapsed_seconds, 5)
+
+
+class WorkflowClientAioCloseTest(unittest.IsolatedAsyncioTestCase):
+    @mock.patch.object(settings, 'DAPR_API_TIMEOUT_SECONDS', None)
+    async def test_close_releases_the_channel(self):
+        server = SilentTcpServer()
+        self.addCleanup(server.close)
+        wf_client = DaprWorkflowClient(
+            host='127.0.0.1', port=str(server.port), api_timeout_seconds=0.5
+        )
+        self.addAsyncCleanup(wf_client.close)
+
+        with self.assertRaises(AioRpcError):
+            await wf_client.get_workflow_state(mock_instance_id)
+
+        await wf_client.close()
+
+        with self.assertRaises(UsageError):
+            await wf_client.get_workflow_state(mock_instance_id)
+
+    async def test_close_is_safe_without_a_channel_and_when_repeated(self):
+        wf_client = DaprWorkflowClient(host='127.0.0.1', port='4001')
+
+        await wf_client.close()
+        await wf_client.close()
 
 
 class WorkflowClientAioChannelOptionsTest(unittest.TestCase):
