@@ -84,9 +84,14 @@ async def _run_async_batch(n_items: int, timeout_s: float) -> int:
     while manager.activity_queue is None:
         await asyncio.sleep(0)
     try:
+        stream = object()
+        worker._response_stream = stream
+        teardown_stream = worker._make_stream_teardown(stream)
         for task_id in range(n_items):
             req = _activity_request(task_id)
-            manager.submit_activity(worker._execute_activity_async, activity, req, '')
+            manager.submit_activity(
+                worker._execute_activity_async, activity, req, '', teardown_stream
+            )
         await asyncio.wait_for(manager.activity_queue.join(), timeout=timeout_s)
     finally:
         manager._shutdown = True
