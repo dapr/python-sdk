@@ -198,7 +198,11 @@ class Actor:
         await self._save_state_internal()
 
     async def _on_invoke_failed_internal(self, exception=None):
-        """Clears states in the cache when actor method invocation is failed."""
+        """Clears uncommitted state changes when an actor method invocation fails.
+
+        This internal callback is called when an exception or a cancellation escapes the
+        invocation, so that changes which were not saved do not leak into the next invocation.
+        """
         await self._reset_state_internal()
 
     async def _reset_state_internal(self) -> None:
