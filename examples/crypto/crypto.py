@@ -16,9 +16,7 @@ from dapr.clients.grpc._crypto import DecryptOptions, EncryptOptions
 
 # Name of the crypto component to use
 CRYPTO_COMPONENT_NAME = 'crypto-localstorage'
-# Name of the RSA private key to use
-RSA_KEY_NAME = 'rsa-private-key.pem'
-# Name of the symmetric (AES) key to use
+# Name of the 256-bit symmetric (AES) key to use, wrapped with A256KW
 SYMMETRIC_KEY_NAME = 'symmetric-key-256'
 
 
@@ -26,7 +24,7 @@ def main():
     print('Running gRPC client synchronous API')
 
     with DaprClient() as dapr:
-        # Step 1: encrypt a string using the RSA key, then decrypt it and show the output in the terminal
+        # Step 1: encrypt a string using the AES key, then decrypt it and show the output in the terminal
         print('Running encrypt/decrypt operation on string')
         encrypt_decrypt_string(dapr)
 
@@ -43,8 +41,8 @@ def encrypt_decrypt_string(dapr: DaprClient):
         data=message.encode(),
         options=EncryptOptions(
             component_name=CRYPTO_COMPONENT_NAME,
-            key_name=RSA_KEY_NAME,
-            key_wrap_algorithm='RSA',
+            key_name=SYMMETRIC_KEY_NAME,
+            key_wrap_algorithm='A256KW',
         ),
     )
 
@@ -57,7 +55,7 @@ def encrypt_decrypt_string(dapr: DaprClient):
         data=encrypt_bytes,
         options=DecryptOptions(
             component_name=CRYPTO_COMPONENT_NAME,
-            key_name=RSA_KEY_NAME,
+            key_name=SYMMETRIC_KEY_NAME,
         ),
     )
 
@@ -79,7 +77,7 @@ def encrypt_decrypt_file(dapr: DaprClient):
             options=EncryptOptions(
                 component_name=CRYPTO_COMPONENT_NAME,
                 key_name=SYMMETRIC_KEY_NAME,
-                key_wrap_algorithm='AES',
+                key_wrap_algorithm='A256KW',
             ),
         )
 
