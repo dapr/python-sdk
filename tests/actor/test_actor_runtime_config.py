@@ -78,6 +78,19 @@ class ActorRuntimeConfigTests(unittest.TestCase):
         self.assertNotIn('remindersStoragePartitions', config.as_dict().keys())
         self.assertNotIn('drainOngoingCallTimeout', config.as_dict().keys())
         self.assertEqual(config.as_dict()['entitiesConfig'], [])
+        self.assertIsNone(config.actor_turn_wait_timeout)
+
+    def test_actor_turn_wait_timeout_is_sdk_only(self):
+        config = ActorRuntimeConfig(actor_turn_wait_timeout=timedelta(seconds=5))
+        self.assertEqual(timedelta(seconds=5), config.actor_turn_wait_timeout)
+        self.assertNotIn('actorTurnWaitTimeout', config.as_dict())
+        self.assertNotIn('actor_turn_wait_timeout', config.as_dict())
+
+    def test_actor_turn_wait_timeout_rejects_non_positive_values(self):
+        for invalid in (timedelta(0), timedelta(seconds=-1)):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    ActorRuntimeConfig(actor_turn_wait_timeout=invalid)
 
     def test_default_config_with_reentrancy(self):
         reentrancyConfig = ActorReentrancyConfig(enabled=True)

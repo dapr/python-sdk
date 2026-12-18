@@ -21,6 +21,7 @@ from unittest import mock
 
 from dapr.actor.runtime.config import ActorRuntimeConfig
 from dapr.actor.runtime.runtime import ActorRuntime
+from dapr.clients.exceptions import DaprInternalError
 from dapr.serializers import DefaultJSONSerializer
 from tests.actor.fake_actor_classes import (
     FakeMultiInterfacesActor,
@@ -249,6 +250,40 @@ class ActorRuntimeTests(unittest.TestCase):
         self.assertIs(actor, manager._active_actors['test-id'].actor)
         self.assertIsNone(manager._active_actors['test-id'].activation_id)
         self.assertEqual('/v1.0/metadata', self.server.request_path())
+
+    def test_set_actor_config_after_register_applies_turn_wait_timeout(self):
+        actor_type = FakeMultiInterfacesActor.__name__
+        manager = ActorRuntime._actor_managers[actor_type]
+        previous = ActorRuntime.get_actor_config()
+        self.addCleanup(ActorRuntime.set_actor_config, previous)
+        ActorRuntime.set_actor_config(
+            ActorRuntimeConfig(actor_turn_wait_timeout=timedelta(milliseconds=20))
+        )
+        request_body = self._serializer.serialize({'message': 'hello dapr'})
+
+        async def scenario() -> None:
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def hold_turn() -> None:
+                async with manager._turn_lock.turn('test-id'):
+                    entered.set()
+                    await release.wait()
+
+            holder = asyncio.ensure_future(hold_turn())
+            await asyncio.wait_for(entered.wait(), 5)
+
+            with self.assertRaises(DaprInternalError) as raised:
+                await asyncio.wait_for(
+                    ActorRuntime.dispatch(actor_type, 'test-id', 'ActionMethod', request_body),
+                    5,
+                )
+            self.assertIn('timed out after', str(raised.exception))
+
+            release.set()
+            await asyncio.wait_for(holder, 5)
+
+        _run(scenario())
 
 
 class ActivationIdGateTests(unittest.IsolatedAsyncioTestCase):

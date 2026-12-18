@@ -23,7 +23,7 @@ from typing import Any, Callable, Coroutine, Dict, List, Optional, Sequence
 from dapr.actor.id import ActorId
 from dapr.actor.runtime._method_context import ActorMethodContext
 from dapr.actor.runtime._reminder_data import ActorReminderData
-from dapr.actor.runtime._turn_lock import ActorTurn, ActorTurnLock
+from dapr.actor.runtime._turn_lock import ActorTurn, ActorTurnLock, ActorTurnTimeoutError
 from dapr.actor.runtime.actor import Actor
 from dapr.actor.runtime.context import ActorRuntimeContext
 from dapr.actor.runtime.method_dispatcher import ActorMethodDispatcher
@@ -132,6 +132,7 @@ class ActorManager:
         reminder_name: str,
         request_body: bytes,
         activation_id: Optional[str] = None,
+        turn_wait_timeout: Optional[float] = None,
     ) -> None:
         if not self._runtime_ctx.actor_type_info.is_remindable():
             raise ValueError(
@@ -156,7 +157,11 @@ class ActorManager:
             return None
 
         await self._dispatch_internal(
-            actor_id, self._reminder_method_context, invoke_reminder, activation_id
+            actor_id,
+            self._reminder_method_context,
+            invoke_reminder,
+            activation_id,
+            turn_wait_timeout=turn_wait_timeout,
         )
 
     async def fire_timer(
@@ -165,6 +170,7 @@ class ActorManager:
         timer_name: str,
         request_body: bytes,
         activation_id: Optional[str] = None,
+        turn_wait_timeout: Optional[float] = None,
     ) -> None:
         timer = self._message_serializer.deserialize(request_body, object)
 
@@ -173,7 +179,11 @@ class ActorManager:
             return None
 
         await self._dispatch_internal(
-            actor_id, self._timer_method_context, invoke_timer, activation_id
+            actor_id,
+            self._timer_method_context,
+            invoke_timer,
+            activation_id,
+            turn_wait_timeout=turn_wait_timeout,
         )
 
     async def dispatch(
@@ -183,6 +193,7 @@ class ActorManager:
         request_body: bytes,
         activation_id: Optional[str] = None,
         reentrancy_id: Optional[str] = None,
+        turn_wait_timeout: Optional[float] = None,
     ) -> bytes:
         method_context = ActorMethodContext.create_for_actor(actor_method_name)
         arg_types = self._dispatcher.get_arg_types(actor_method_name)
@@ -200,7 +211,12 @@ class ActorManager:
             return rtnval
 
         rtn_obj = await self._dispatch_internal(
-            actor_id, method_context, invoke_method, activation_id, reentrancy_id
+            actor_id,
+            method_context,
+            invoke_method,
+            activation_id,
+            reentrancy_id,
+            turn_wait_timeout=turn_wait_timeout,
         )
         return self._message_serializer.serialize(rtn_obj)
 
@@ -211,15 +227,26 @@ class ActorManager:
         dispatch_action: Callable[[Actor], Coroutine[Any, Any, Optional[bytes]]],
         activation_id: Optional[str] = None,
         reentrancy_id: Optional[str] = None,
+        turn_wait_timeout: Optional[float] = None,
     ) -> object:
         in_chain = self._turn_lock.is_in_chain(actor_id.id, reentrancy_id)
         admitted_id = None if in_chain else activation_id
         ticket = self._admit(actor_id.id, admitted_id)
         try:
-            async with self._turn_lock.turn(actor_id.id, reentrancy_id) as turn:
-                active = await self._enter_turn(actor_id, activation_id, ticket, turn)
-                turn.allow_reentrancy()
-                return await self._invoke(actor_id, active.actor, method_context, dispatch_action)
+            try:
+                async with self._turn_lock.turn(
+                    actor_id.id, reentrancy_id, timeout=turn_wait_timeout
+                ) as turn:
+                    active = await self._enter_turn(actor_id, activation_id, ticket, turn)
+                    turn.allow_reentrancy()
+                    return await self._invoke(
+                        actor_id, active.actor, method_context, dispatch_action
+                    )
+            except ActorTurnTimeoutError as ex:
+                raise DaprInternalError(
+                    f'{actor_id} timed out after {turn_wait_timeout}s waiting for its turn, '
+                    'the call was not run'
+                ) from ex
         finally:
             self._release_admission(actor_id.id, admitted_id)
 

@@ -18,7 +18,7 @@ import threading
 import unittest
 from typing import List, Optional, Tuple
 
-from dapr.actor.runtime._turn_lock import ActorTurnLock, _Waiter
+from dapr.actor.runtime._turn_lock import ActorTurnLock, ActorTurnTimeoutError, _Waiter
 from tests.actor.utils import _let_pending_tasks_run
 
 WAIT_SECONDS = 5
@@ -240,6 +240,105 @@ class ActorTurnLockTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.wait_for(holder, WAIT_SECONDS)
         self.assertFalse(self._lock.is_in_chain('a', 'chain'))
+
+    async def test_waiter_timeout_raises_and_leaves_holder_unaffected(self):
+        holder, release = await self._start_holding()
+
+        async def timed_wait() -> None:
+            async with self._lock.turn('a', timeout=0.01):
+                pass
+
+        with self.assertRaises(ActorTurnTimeoutError) as raised:
+            await asyncio.wait_for(timed_wait(), WAIT_SECONDS)
+        self.assertIsInstance(raised.exception.__cause__, asyncio.TimeoutError)
+        self.assertFalse(holder.done())
+
+        release.set()
+        await asyncio.wait_for(holder, WAIT_SECONDS)
+        self.assertEqual({}, self._lock._entries)
+
+    async def test_next_waiter_gets_turn_after_earlier_waiter_times_out(self):
+        holder, release = await self._start_holding()
+        order: List[str] = []
+
+        async def timed_wait() -> None:
+            async with self._lock.turn('a', timeout=0.01):
+                order.append('timed_out')
+
+        timed_out = asyncio.ensure_future(timed_wait())
+        await _let_pending_tasks_run()
+        next_waiter = asyncio.ensure_future(self._record(order, 'next'))
+        await _let_pending_tasks_run()
+
+        with self.assertRaises(ActorTurnTimeoutError):
+            await asyncio.wait_for(timed_out, WAIT_SECONDS)
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(holder, next_waiter), WAIT_SECONDS)
+        self.assertEqual(['next'], order)
+        self.assertEqual({}, self._lock._entries)
+
+    async def test_waiter_with_timeout_cancelled_after_grant_does_not_stick_lock(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        order: List[str] = []
+        waiters: List['asyncio.Task[None]'] = []
+
+        async def timed_wait() -> None:
+            async with self._lock.turn('a', timeout=WAIT_SECONDS):
+                order.append('granted')
+
+        async def release_then_cancel_next() -> None:
+            async with self._lock.turn('a'):
+                entered.set()
+                await release.wait()
+            # Same step as _release granting waiters[0]; cancel before _resolve
+            # runs on the event loop while waiting inside asyncio.wait_for.
+            waiters[0].cancel()
+
+        holder = asyncio.ensure_future(release_then_cancel_next())
+        await asyncio.wait_for(entered.wait(), WAIT_SECONDS)
+        waiters.append(asyncio.ensure_future(timed_wait()))
+        waiters.append(asyncio.ensure_future(self._record(order, 'next')))
+        await _let_pending_tasks_run()
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(holder, waiters[1]), WAIT_SECONDS)
+        self.assertTrue(waiters[0].cancelled())
+        self.assertEqual(['next'], order)
+        self.assertEqual({}, self._lock._entries)
+
+    async def test_idle_and_reentrant_calls_never_time_out(self):
+        order: List[str] = []
+        async with self._lock.turn('a', timeout=0.0):
+            order.append('idle')
+        self.assertEqual(['idle'], order)
+
+        holder, release = await self._start_holding(reentrancy_id='chain', allow_reentrancy=True)
+        async with self._lock.turn('a', reentrancy_id='chain', timeout=0.0) as turn:
+            self.assertTrue(turn.reentered)
+            order.append('reentrant')
+        release.set()
+        await asyncio.wait_for(holder, WAIT_SECONDS)
+        self.assertEqual(['idle', 'reentrant'], order)
+        self.assertEqual({}, self._lock._entries)
+
+    async def test_none_timeout_waits_indefinitely(self):
+        holder, release = await self._start_holding()
+        order: List[str] = []
+
+        async def wait_without_timeout() -> None:
+            async with self._lock.turn('a', timeout=None):
+                order.append('waited')
+
+        waiter = asyncio.ensure_future(wait_without_timeout())
+        await _let_pending_tasks_run()
+        self.assertFalse(waiter.done())
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(holder, waiter), WAIT_SECONDS)
+        self.assertEqual(['waited'], order)
+        self.assertEqual({}, self._lock._entries)
 
 
 class ActorTurnLockEventLoopTests(unittest.TestCase):
