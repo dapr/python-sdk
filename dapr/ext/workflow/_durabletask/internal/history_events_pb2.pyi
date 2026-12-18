@@ -483,21 +483,40 @@ class DetachedWorkflowInstanceCreatedEvent(_message.Message):
     """DetachedWorkflowInstanceCreatedEvent records that a running workflow
     created a new, detached workflow instance via CreateDetachedWorkflowAction.
     The new workflow has no parent linkage (no completion or failure flows
-    back), so this event only stores a pointer to the spawned instance — the
-    inputs themselves are consumed directly from the action when scheduling.
+    back), so this event stores the spawned instance's ID, workflow name and
+    version, so the caller's history identifies which workflow it started. The
+    app that runs it is in the history event's router. The input is not
+    stored: it is consumed directly from the action when scheduling.
     Replay matches on instanceId, so it is the same value the action carried.
     """
 
     DESCRIPTOR: _descriptor.Descriptor
 
     INSTANCEID_FIELD_NUMBER: _builtins.int
+    NAME_FIELD_NUMBER: _builtins.int
+    VERSION_FIELD_NUMBER: _builtins.int
     instanceId: _builtins.str
+    name: _builtins.str
+    """name of the spawned workflow, copied from
+    CreateDetachedWorkflowAction.name. Empty in events written before this
+    field was added.
+    """
+    @_builtins.property
+    def version(self) -> _wrappers_pb2.StringValue:
+        """version of the spawned workflow, copied from
+        CreateDetachedWorkflowAction.version. Absent when the action set none.
+        """
+
     def __init__(
         self,
         *,
         instanceId: _builtins.str = ...,
+        name: _builtins.str = ...,
+        version: _wrappers_pb2.StringValue | None = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["instanceId", b"instanceId"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["version", b"version"]  # noqa: Y015
+    def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["instanceId", b"instanceId", "name", b"name", "version", b"version"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___DetachedWorkflowInstanceCreatedEvent: _TypeAlias = DetachedWorkflowInstanceCreatedEvent  # noqa: Y015
