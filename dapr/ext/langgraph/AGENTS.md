@@ -60,23 +60,24 @@ all_checkpoints = [t async for t in cp.alist(config)]
 
 **`put_writes(config, writes, task_id, task_path)`** — Stores the pending writes of a checkpoint under one key, keyed by task id and write index. Each write is serialized with `serde.dumps_typed()` and base64-encoded. `get_tuple` returns them as `pending_writes`.
 
-**`list(config, filter, before, limit)`** — Lists the checkpoints of one thread and namespace, newest first, from its index, each with its `pending_writes`. Entries of the older `dapr_checkpoint_registry` key are listed only for the thread they belong to. Without a `thread_id` nothing is returned. It does not search across threads or namespaces, and checkpoints saved before the index existed are not listed (the latest one still loads through `get_tuple`).
+**`list(config, filter, before, limit)`** — Lists the checkpoints of one thread and namespace, each with its `pending_writes`, from the older `dapr_checkpoint_registry` key. Only the entries of the requested thread are listed. Without a `thread_id` nothing is returned. `put` does not add to that registry, so checkpoints saved by `put` or `aput` are not listed (the latest one still loads through `get_tuple`). Listing them would mean walking the parent links from the latest checkpoint, which is not implemented.
 
-**`delete_thread(config)`** — Deletes the `{key_prefix}:{thread_id}` key and removes it from the registry. It does not delete the checkpoint, pointer, index or writes keys.
+**`delete_thread(config)`** — Deletes the `{key_prefix}:{thread_id}` key and removes it from the registry. It does not delete the checkpoint, pointer or writes keys.
 
 **`aput`, `aput_writes`, `aget_tuple`, `alist`** — Async counterparts of `put`, `put_writes`, `get_tuple` and `list`, which LangGraph calls from `ainvoke` / `astream`. They use the async client (`dapr.aio.clients.DaprClient`), which is created lazily on the first async call. The checkpointer stays bound to that event loop, and raises `RuntimeError` from another one, until `aclose()` is called. The sync and async variants share the same helpers, so they save and read exactly the same keys and payloads; only the I/O differs. There is no `adelete_thread` yet.
 
-**Consistency** — `put` saves the checkpoint, then the latest pointer, then the index, as separate requests. A failure leaves the previous checkpoint readable and repeating the call repairs the rest. The index and pending writes are read-modify-write: a lock serializes writers of one instance, and saves carry the etag with first-write concurrency, so a writer in another process or on the other (sync or async) path retries instead of overwriting. This protection needs a state store that supports etags. The latest pointer itself is last-write-wins.
+**Thread ids with `:` or `%`** — Versions before the encoding saved such a thread under its raw id, so thread `a` with namespace `b:c` and thread `a:b` with namespace `c` shared the key `checkpoint_latest:a:b:c`. Keys are now built from the encoded id. `get_tuple` and `aget_tuple` fall back to the raw key when the encoded one is empty. Every read uses a stored checkpoint only if it names the requested thread and namespace, because the raw key of an old thread can be the encoded key of another one. `list` does not read such old entries.
 
-**Cost and limits** — `put` makes four state requests (checkpoint, pointer, index read and save). `get_tuple` makes three (pointer, checkpoint, writes). `list` makes two per returned checkpoint. The index holds every checkpoint id of a thread in one value (about 40 bytes each) and is rewritten by each `put`, so very long threads can reach the value size limit of the state store.
+**Consistency** — `put` saves the checkpoint, then the latest pointer, as separate requests. A failure leaves the previous checkpoint readable and repeating the call repairs the rest. The pending writes are read-modify-write: a lock serializes writers of one instance, and saves carry the etag with first-write concurrency, so a writer in another process or on the other (sync or async) path retries instead of overwriting. This protection needs a state store that supports etags. The latest pointer itself is last-write-wins.
+
+**Cost and limits** — `put` makes two state requests (checkpoint and pointer). `get_tuple` makes three (pointer, checkpoint, writes). `list` makes two per returned checkpoint.
 
 ## Data storage schema
 
 | Key pattern | Contents |
 |-------------|----------|
-| `checkpoint:{thread_id}:{ns}:{id}` | Full checkpoint data (channel values, versions, metadata) |
-| `checkpoint_latest:{thread_id}:{ns}` | Points to the latest checkpoint key |
-| `checkpoint_index:{thread_id}:{ns}` | Checkpoint ids of the thread, oldest first (`:` and `%` in `thread_id` are percent-encoded) |
+| `checkpoint:{thread_id}:{ns}:{id}` | Full checkpoint data (channel values, versions, metadata). `:` and `%` in `thread_id` are percent-encoded; `ns` is not |
+| `checkpoint_latest:{thread_id}:{ns}` | Points to the latest checkpoint key (`thread_id` encoded the same way) |
 | `checkpoint_writes:{thread_id}:{ns}:{id}` | Pending writes of a checkpoint (`thread_id` encoded the same way) |
 | `dapr_checkpoint_registry` | Legacy list of checkpoint keys, still read by `list()` for the requested thread |
 

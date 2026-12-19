@@ -63,12 +63,9 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
 
     The state operations of one call are separate requests, not a transaction. They are ordered
     so that a failure leaves the previous checkpoint readable, and repeating the call repairs it.
-    The checkpoint index and the pending writes are updated by read-modify-write, guarded by the
-    state store's etags so that writers in other processes are not overwritten. This protection
-    needs a state store that supports etags.
-
-    The index holds every checkpoint id of a thread in one value, so it grows with the thread and
-    is rewritten by each `put`. Mind the value size limit of the state store for long threads.
+    The pending writes are updated by read-modify-write, guarded by the state store's etags so
+    that writers in other processes are not overwritten. This protection needs a state store that
+    supports etags.
     """
 
     REGISTRY_KEY = 'dapr_checkpoint_registry'
@@ -99,8 +96,11 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
 
         return f'{self.key_prefix}:{thread_id}'
 
-    def _get_async_client(self) -> DaprClientAsync:
-        """Returns the async Dapr client, creating it on first use.
+    def _get_async_client(self) -> Tuple[DaprClientAsync, asyncio.Lock]:
+        """Returns the async Dapr client and its lock, creating them on first use.
+
+        Callers keep both in locals for the rest of the call, so that a concurrent `aclose` cannot
+        take them away in the middle of it.
 
         It is created lazily so that its gRPC channel is bound to the event loop that makes the
         first async call, rather than to whichever loop (if any) exists in `__init__`. The
@@ -120,7 +120,7 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
                 'DaprCheckpointer is bound to the event loop that first used its async client. '
                 'Call `await aclose()` before using it from another event loop.'
             )
-        return self._async_client
+        return self._async_client, cast(asyncio.Lock, self._async_lock)
 
     async def aclose(self) -> None:
         """Closes the async Dapr client, if one was created.
@@ -143,11 +143,6 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         for key, value in entries:
             self.client.save_state(store_name=self.store_name, key=key, value=value)
 
-        with self._lock:
-            self._update_state(
-                self._index_key(next_config), lambda data: self._index_with(next_config, data)
-            )
-
         return next_config
 
     async def aput(
@@ -159,14 +154,9 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
     ) -> RunnableConfig:
         """Async counterpart of `put`, using the async Dapr client."""
         next_config, entries = self._prepare_put(config, checkpoint, metadata)
-        client = self._get_async_client()
+        client, _ = self._get_async_client()
         for key, value in entries:
             await client.save_state(store_name=self.store_name, key=key, value=value)
-
-        async with self._async_lock:
-            await self._aupdate_state(
-                self._index_key(next_config), lambda data: self._index_with(next_config, data)
-            )
 
         return next_config
 
@@ -242,9 +232,7 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
 
         _, data = self.serde.dumps_typed(checkpoint_data)
 
-        latest_pointer_key = (
-            f'checkpoint_latest:{storage_safe_thread_id}:{storage_safe_checkpoint_ns}'
-        )
+        latest_pointer_key = self._latest_pointer_key(next_config)
 
         return next_config, [(checkpoint_key, data), (latest_pointer_key, checkpoint_key)]
 
@@ -270,11 +258,11 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         task_path: str = '',
     ) -> None:
         """Async counterpart of `put_writes`, using the async Dapr client."""
-        self._get_async_client()
+        client, lock = self._get_async_client()
         key = self._writes_key(config)
-        async with self._async_lock:
+        async with lock:
             await self._aupdate_state(
-                key, lambda data: self._merged_writes(data, writes, task_id, task_path)
+                client, key, lambda data: self._merged_writes(data, writes, task_id, task_path)
             )
 
     def _update_state(self, key: str, update: Callable[[Union[str, bytes]], Optional[str]]) -> None:
@@ -302,10 +290,12 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
             time.sleep(self._backoff(attempt))
 
     async def _aupdate_state(
-        self, key: str, update: Callable[[Union[str, bytes]], Optional[str]]
+        self,
+        client: DaprClientAsync,
+        key: str,
+        update: Callable[[Union[str, bytes]], Optional[str]],
     ) -> None:
         """Async counterpart of `_update_state`."""
-        client = self._get_async_client()
         for attempt in range(1, _UPDATE_ATTEMPTS + 1):
             resp = await client.get_state(store_name=self.store_name, key=key)
             value = update(resp.data)
@@ -365,13 +355,23 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         if not data:
             return []
 
+        # LangGraph applies the writes of a super-step in (task_path, task_id, idx) order, and a
+        # saver has to return them in it; the stored order is the order they were saved in.
+        writes = sorted(
+            json.loads(data).values(),
+            key=lambda write: (
+                write.get('task_path', ''),
+                write['task_id'],
+                write.get('idx', 0),
+            ),
+        )
         return [
             (
                 write['task_id'],
                 write['channel'],
                 self.serde.loads_typed((write['type'], base64.b64decode(write['blob']))),
             )
-            for write in json.loads(data).values()
+            for write in writes
         ]
 
     def list(
@@ -389,14 +389,8 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         """
         checkpoints: List[CheckpointTuple] = []
         registry = self.client.get_state(store_name=self.store_name, key=self.REGISTRY_KEY)
-        index_key = self._index_key(config)
-        index = (
-            self.client.get_state(store_name=self.store_name, key=index_key).data
-            if index_key
-            else None
-        )
 
-        for key, checkpoint_config in self._listed_keys(config, registry.data, index, before):
+        for key, checkpoint_config in self._listed_keys(config, registry.data, before):
             if limit is not None and len(checkpoints) >= limit:
                 break
             resp = self.client.get_state(store_name=self.store_name, key=key)
@@ -415,34 +409,29 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         limit: Optional[int] = None,
     ) -> AsyncIterator[CheckpointTuple]:
         """Async counterpart of `list`, using the async Dapr client."""
-        client = self._get_async_client()
+        client, _ = self._get_async_client()
         registry = await client.get_state(store_name=self.store_name, key=self.REGISTRY_KEY)
-        index_key = self._index_key(config)
-        index = None
-        if index_key:
-            index = (await client.get_state(store_name=self.store_name, key=index_key)).data
 
         count = 0
-        for key, checkpoint_config in self._listed_keys(config, registry.data, index, before):
+        for key, checkpoint_config in self._listed_keys(config, registry.data, before):
             if limit is not None and count >= limit:
                 return
             resp = await client.get_state(store_name=self.store_name, key=key)
             checkpoint_tuple = self._checkpoint_tuple_from_data(checkpoint_config, resp.data)
             if checkpoint_tuple is not None and self._matches(checkpoint_tuple, filter):
                 count += 1
-                yield await self._awith_pending_writes(checkpoint_tuple)
+                yield await self._awith_pending_writes(client, checkpoint_tuple)
 
     def _listed_keys(
         self,
         config: Optional[RunnableConfig],
         registry: Union[str, bytes, None],
-        index: Union[str, bytes, None],
         before: Optional[RunnableConfig],
     ) -> List[Tuple[str, RunnableConfig]]:
         """Returns the state keys to list, each with the config of its checkpoint.
 
-        The thread's index comes first, newest first. Entries of the legacy registry that belong
-        to the same thread and namespace follow. Nothing is listed without a `thread_id`.
+        Only entries of the registry that belong to the same thread and namespace are listed.
+        Nothing is listed without a `thread_id`.
         """
         configurable = (config or {}).get('configurable', {})
         thread_id = configurable.get('thread_id')
@@ -452,16 +441,9 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         wanted_id = configurable.get('checkpoint_id')
         before_id = before['configurable'].get('checkpoint_id') if before else None
 
-        candidates: List[Tuple[str, Optional[str]]] = [
-            (self._make_safe_checkpoint_key(thread_id, checkpoint_ns, checkpoint_id), checkpoint_id)
-            for checkpoint_id in reversed(json.loads(index) if index else [])
-        ]
-
-        listed = {key for key, _ in candidates}
+        candidates: List[Tuple[str, Optional[str]]] = []
         checkpoint_prefix = self._make_safe_checkpoint_key(thread_id, checkpoint_ns, '')
         for key in json.loads(registry) if registry else []:
-            if key in listed:
-                continue
             if key == self._get_key(config):
                 candidates.append((key, None))
             elif key.startswith(checkpoint_prefix) and ':' not in key[len(checkpoint_prefix) :]:
@@ -512,17 +494,32 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         checkpoint_ns = configurable.get('checkpoint_ns', '')
         checkpoint_id = configurable.get('checkpoint_id')
 
+        # Versions before the thread id was encoded stored such threads under the raw id.
+        has_legacy_keys = self._key_part(thread_id) != thread_id
+
         if checkpoint_id:
             key = self._make_safe_checkpoint_key(thread_id, checkpoint_ns, checkpoint_id)
+            data = self.client.get_state(store_name=self.store_name, key=key).data
+            if not data and has_legacy_keys:
+                data = self.client.get_state(
+                    store_name=self.store_name,
+                    key=self._make_safe_checkpoint_key(
+                        thread_id, checkpoint_ns, checkpoint_id, legacy=True
+                    ),
+                ).data
         else:
             pointer = self.client.get_state(
                 store_name=self.store_name, key=self._latest_pointer_key(config)
             )
+            if not pointer.data and has_legacy_keys:
+                pointer = self.client.get_state(
+                    store_name=self.store_name,
+                    key=self._latest_pointer_key(config, legacy=True),
+                )
             if not pointer.data:
                 return None
             key = self._decode_pointer(pointer.data)
-
-        data = self.client.get_state(store_name=self.store_name, key=key).data
+            data = self.client.get_state(store_name=self.store_name, key=key).data
         checkpoint_config = self._checkpoint_config(
             thread_id, checkpoint_ns, checkpoint_id or self._checkpoint_id_from_key(key)
         )
@@ -534,23 +531,39 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
 
     async def aget_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
         """Async counterpart of `get_tuple`, using the async Dapr client."""
-        client = self._get_async_client()
+        client, _ = self._get_async_client()
         configurable = config['configurable']
         thread_id = configurable['thread_id']
         checkpoint_ns = configurable.get('checkpoint_ns', '')
         checkpoint_id = configurable.get('checkpoint_id')
 
+        has_legacy_keys = self._key_part(thread_id) != thread_id
+
         if checkpoint_id:
             key = self._make_safe_checkpoint_key(thread_id, checkpoint_ns, checkpoint_id)
+            data = (await client.get_state(store_name=self.store_name, key=key)).data
+            if not data and has_legacy_keys:
+                data = (
+                    await client.get_state(
+                        store_name=self.store_name,
+                        key=self._make_safe_checkpoint_key(
+                            thread_id, checkpoint_ns, checkpoint_id, legacy=True
+                        ),
+                    )
+                ).data
         else:
             pointer = await client.get_state(
                 store_name=self.store_name, key=self._latest_pointer_key(config)
             )
+            if not pointer.data and has_legacy_keys:
+                pointer = await client.get_state(
+                    store_name=self.store_name,
+                    key=self._latest_pointer_key(config, legacy=True),
+                )
             if not pointer.data:
                 return None
             key = self._decode_pointer(pointer.data)
-
-        data = (await client.get_state(store_name=self.store_name, key=key)).data
+            data = (await client.get_state(store_name=self.store_name, key=key)).data
         checkpoint_config = self._checkpoint_config(
             thread_id, checkpoint_ns, checkpoint_id or self._checkpoint_id_from_key(key)
         )
@@ -558,7 +571,7 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         if checkpoint_tuple is None:
             return None
 
-        return await self._awith_pending_writes(checkpoint_tuple)
+        return await self._awith_pending_writes(client, checkpoint_tuple)
 
     def _names_checkpoint(self, config: Optional[RunnableConfig]) -> bool:
         return bool((config or {}).get('configurable', {}).get('checkpoint_id'))
@@ -571,18 +584,26 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         data = self.client.get_state(store_name=self.store_name, key=key).data
         return checkpoint_tuple._replace(pending_writes=self._pending_writes(data))
 
-    async def _awith_pending_writes(self, checkpoint_tuple: CheckpointTuple) -> CheckpointTuple:
+    async def _awith_pending_writes(
+        self, client: DaprClientAsync, checkpoint_tuple: CheckpointTuple
+    ) -> CheckpointTuple:
         if not self._names_checkpoint(checkpoint_tuple.config):
             return checkpoint_tuple
         key = self._writes_key(checkpoint_tuple.config)
-        data = (await self._get_async_client().get_state(store_name=self.store_name, key=key)).data
+        data = (await client.get_state(store_name=self.store_name, key=key)).data
         return checkpoint_tuple._replace(pending_writes=self._pending_writes(data))
 
-    def _latest_pointer_key(self, config: RunnableConfig) -> str:
+    def _latest_pointer_key(self, config: RunnableConfig, legacy: bool = False) -> str:
+        """Key of the pointer to the latest checkpoint of a thread and namespace.
+
+        With `legacy`, the thread id is used as it is, as versions before the encoding did.
+        """
         thread_id = config['configurable']['thread_id']
         checkpoint_ns = config['configurable'].get('checkpoint_ns', '')
 
         storage_safe_thread_id = self._safe_id(thread_id)
+        if not legacy:
+            storage_safe_thread_id = self._key_part(storage_safe_thread_id)
         storage_safe_checkpoint_ns = self._safe_ns(checkpoint_ns)
 
         return ':'.join(
@@ -593,23 +614,6 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
             ]
         )
 
-    def _index_key(self, config: Optional[RunnableConfig]) -> Optional[str]:
-        """Key of the list of checkpoint ids of a thread, or None if `config` names no thread."""
-        configurable = (config or {}).get('configurable', {})
-        thread_id = configurable.get('thread_id')
-        if not thread_id:
-            return None
-        checkpoint_ns = self._safe_ns(configurable.get('checkpoint_ns', ''))
-        return f'checkpoint_index:{self._key_part(thread_id)}:{checkpoint_ns}'
-
-    def _index_with(self, config: RunnableConfig, data: Union[str, bytes]) -> Optional[str]:
-        """Returns the index with the checkpoint of `config` added, or None if already there."""
-        index = json.loads(data) if data else []
-        checkpoint_id = config['configurable']['checkpoint_id']
-        if checkpoint_id in index:
-            return None
-        return json.dumps([*index, checkpoint_id])
-
     def _writes_key(self, config: RunnableConfig) -> str:
         configurable = config['configurable']
         checkpoint_ns = self._safe_ns(configurable.get('checkpoint_ns', ''))
@@ -619,6 +623,8 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
 
     def _key_part(self, value: Any) -> str:
         # Namespaces contain ":", so a thread id must not, or two threads could share a key.
+        # Namespaces are left as they are: they come after the thread id, so they cannot move
+        # its boundary, and encoding them would change the keys of every subgraph checkpoint.
         return str(value).replace('%', '%25').replace(':', '%3A')
 
     def _checkpoint_config(
@@ -646,11 +652,10 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         if not data:
             return None
 
-        # A msgpack map never starts with "{", so the first byte tells the formats apart.
-        if isinstance(data, str) or data[:1] == b'{':
-            stored = json.loads(data)
-        else:
-            stored = self.serde.loads_typed(('msgpack', data))
+        stored = self._load_stored(data)
+
+        if not self._stored_for(stored, config):
+            return None
 
         checkpoint = stored.get('checkpoint')
         metadata = stored.get('metadata')
@@ -689,6 +694,29 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
             metadata=metadata,
             parent_config=parent_config,
             pending_writes=[],
+        )
+
+    def _load_stored(self, data: Union[str, bytes]) -> dict:
+        # A msgpack map never starts with "{", so the first byte tells the formats apart.
+        if isinstance(data, str) or data[:1] == b'{':
+            return json.loads(data)
+        return self.serde.loads_typed(('msgpack', data))
+
+    def _stored_for(self, stored: dict, config: RunnableConfig) -> bool:
+        """Tells whether a stored checkpoint was saved for the thread and namespace of `config`.
+
+        Keys written by versions before the thread id was encoded can be the keys of another
+        thread, for example thread `a` with namespace `b:c` and thread `a:b` with namespace `c`.
+        The stored checkpoint says which of them it belongs to. State that names no thread is
+        taken as it is.
+        """
+        configurable = (config or {}).get('configurable', {})
+        thread_id = stored.get('thread_id')
+        if thread_id is not None and thread_id != self._safe_id(configurable.get('thread_id', '')):
+            return False
+        checkpoint_ns = stored.get('checkpoint_ns')
+        return checkpoint_ns is None or checkpoint_ns == self._safe_ns(
+            configurable.get('checkpoint_ns', '')
         )
 
     def _safe_id(self, id) -> str:
@@ -733,11 +761,13 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
         thread_id: str,
         checkpoint_ns: str,
         checkpoint_id: str,
+        legacy: bool = False,
     ) -> str:
+        """Key of a checkpoint. With `legacy`, the thread id is used as it is."""
         return ':'.join(
             [
                 'checkpoint',
-                thread_id,
+                thread_id if legacy else self._key_part(thread_id),
                 checkpoint_ns,
                 checkpoint_id,
             ]

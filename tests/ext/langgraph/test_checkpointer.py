@@ -177,7 +177,6 @@ class DaprCheckpointerTest(unittest.TestCase):
 
         mock_client.get_state.side_effect = [
             mock.Mock(data=json.dumps(registry)),
-            mock.Mock(data=b''),  # no index for this thread
             mock.Mock(data=json.dumps(cp_wrapper)),
         ]
 
@@ -337,13 +336,11 @@ class DaprCheckpointerAsyncTest(unittest.IsolatedAsyncioTestCase):
         checkpoint_key = f'checkpoint:t1::{self.checkpoint["id"]}'
         assert next_config['configurable']['checkpoint_id'] == self.checkpoint['id']
 
-        first_call, second_call, third_call = self.mock_async_client.save_state.await_args_list
+        first_call, second_call = self.mock_async_client.save_state.await_args_list
         assert first_call.kwargs['store_name'] == 'statestore'
         assert first_call.kwargs['key'] == checkpoint_key
         assert second_call.kwargs['key'] == 'checkpoint_latest:t1:__empty__'
         assert second_call.kwargs['value'] == checkpoint_key
-        assert third_call.kwargs['key'] == 'checkpoint_index:t1:__empty__'
-        assert json.loads(third_call.kwargs['value']) == [self.checkpoint['id']]
         self.mock_client.save_state.assert_not_called()
 
     async def test_aput_matches_put(self):
@@ -395,7 +392,6 @@ class DaprCheckpointerAsyncTest(unittest.IsolatedAsyncioTestCase):
         }
         self.mock_async_client.get_state.side_effect = [
             mock.Mock(data=json.dumps(registry)),
-            mock.Mock(data=b''),  # no index for this thread
             mock.Mock(data=json.dumps(cp_wrapper)),
         ]
 
@@ -492,7 +488,8 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         sync_patcher = mock.patch('dapr.ext.langgraph.dapr_checkpointer.DaprClient')
         async_patcher = mock.patch('dapr.ext.langgraph.dapr_checkpointer.DaprClientAsync')
         client = sync_patcher.start().return_value
-        async_client = async_patcher.start().return_value
+        self.async_client_cls = async_patcher.start()
+        async_client = self.async_client_cls.return_value
         self.addCleanup(sync_patcher.stop)
         self.addCleanup(async_patcher.stop)
         client.get_state.side_effect = get_state
@@ -547,12 +544,13 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         result = graph.invoke({'messages': [HumanMessage(content='two')]}, self.config)
 
         assert [m.content for m in result['messages']] == ['one', 'hello', 'two', 'hello']
-        assert len(list(graph.get_state_history(self.config))) == 6
+        assert len(graph.get_state(self.config).values['messages']) == 4
 
     async def test_listed_checkpoints_carry_their_pending_writes(self):
         metadata = {'source': 'loop', 'step': 0, 'parents': {}}
         saved = await self.cp.aput(self.config, self.checkpoint(), metadata, {})
         await self.cp.aput_writes(saved, [('a', 1)], task_id='task1')
+        self.register(saved)
 
         listed = [item async for item in self.cp.alist(self.config)]
 
@@ -610,12 +608,24 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
             ('task2', 'a', 'other'),
         ]
 
+    async def test_pending_writes_come_back_in_task_path_order(self):
+        config = await self.cp.aput(self.config, self.checkpoint(), {'step': 1}, {})
+
+        await self.cp.aput_writes(config, [('ch', 'b')], 'task-0', '~pull, 02')
+        await self.cp.aput_writes(config, [('ch', 'a1'), ('ch', 'a2')], 'task-f', '~pull, 01')
+        await self.cp.aput_writes(config, [('ch', 'input')], 'task-8')
+
+        expected = ['input', 'a1', 'a2', 'b']
+        assert [w[2] for w in (await self.cp.aget_tuple(self.config)).pending_writes] == expected
+        assert [w[2] for w in self.cp.get_tuple(self.config).pending_writes] == expected
+
     async def test_alist_applies_filter_before_and_limit(self):
         config = self.config
         configs = []
         for step in range(3):
             config = await self.cp.aput(config, self.checkpoint(), {'step': step}, {})
             configs.append(config)
+        self.register(*reversed(configs))
 
         async def steps(**kwargs):
             return [t.metadata['step'] async for t in self.cp.alist(self.config, **kwargs)]
@@ -638,10 +648,20 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         self.fail_on = None
         await self.cp.aput(config, second, {'step': 2}, {})
         assert (await self.cp.aget_tuple(self.config)).metadata['step'] == 2
-        assert len([t async for t in self.cp.alist(self.config)]) == 2
+        assert (await self.cp.aget_tuple(config)).metadata['step'] == 1
 
     async def saved_config(self, config=None):
         return await self.cp.aput(config or self.config, self.checkpoint(), {'step': 1}, {})
+
+    def register(self, *configs):
+        """Lists checkpoints in the registry, which only older versions of `put` wrote to."""
+        configurable = [config['configurable'] for config in configs]
+        self.state['dapr_checkpoint_registry'] = json.dumps(
+            [
+                f'checkpoint:{c["thread_id"]}:{c.get("checkpoint_ns", "")}:{c["checkpoint_id"]}'
+                for c in configurable
+            ]
+        ).encode()
 
     async def test_one_instance_serializes_its_own_async_writers(self):
         config = await self.saved_config()
@@ -683,7 +703,6 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         )
 
         assert len((await self.cp.aget_tuple(config)).pending_writes) == 10
-        assert len([t async for t in self.cp.alist(self.config)]) == 3
         assert self.conflicts > 0
 
     async def test_a_store_that_keeps_rejecting_the_etag_raises(self):
@@ -727,8 +746,10 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         other = await self.saved_config({'configurable': {'thread_id': 'other'}})
         mine = await self.saved_config()
         other_id = other['configurable']['checkpoint_id']
+        self.register(mine)
+        registry = json.loads(self.state['dapr_checkpoint_registry'])
         self.state['dapr_checkpoint_registry'] = json.dumps(
-            [f'checkpoint:other::{other_id}', 'lg:other']
+            [*registry, f'checkpoint:other::{other_id}', 'lg:other']
         ).encode()
 
         assert [t.config async for t in self.cp.alist(self.config)] == [mine]
@@ -741,23 +762,90 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         mine = await self.saved_config()
         root_of_nested = {'configurable': {'thread_id': 't1', 'checkpoint_ns': 'child'}}
         key = f'checkpoint:t1:child:1:{nested["configurable"]["checkpoint_id"]}'
-        self.state['dapr_checkpoint_registry'] = json.dumps([key]).encode()
+        self.register(mine)
+        registry = json.loads(self.state['dapr_checkpoint_registry'])
+        self.state['dapr_checkpoint_registry'] = json.dumps([*registry, key]).encode()
 
         assert [t async for t in self.cp.alist(root_of_nested)] == []
         assert [t.config async for t in self.cp.alist(self.config)] == [mine]
 
-    async def test_thread_ids_with_colons_do_not_share_an_index(self):
-        await self.saved_config({'configurable': {'thread_id': 'a', 'checkpoint_ns': 'b:c'}})
+    async def test_thread_ids_with_colons_do_not_share_keys(self):
+        first = await self.saved_config(
+            {'configurable': {'thread_id': 'a', 'checkpoint_ns': 'b:c'}}
+        )
 
         clashing = {'configurable': {'thread_id': 'a:b', 'checkpoint_ns': 'c'}}
-        assert [t async for t in self.cp.alist(clashing)] == []
+        assert await self.cp.aget_tuple(clashing) is None
+        assert self.cp.get_tuple(clashing) is None
 
-    async def test_an_overwritten_checkpoint_is_reported(self):
-        self.state['checkpoint_latest:t1:__empty__'] = b'checkpoint:t1::old'
-        self.state['checkpoint:t1::old'] = json.dumps({'channel': 'a', 'task_id': 't'}).encode()
+        second = await self.saved_config(clashing)
+        first_id = first['configurable']['checkpoint_id']
+        second_id = second['configurable']['checkpoint_id']
+        first_config = {'configurable': {'thread_id': 'a', 'checkpoint_ns': 'b:c'}}
+        assert (await self.cp.aget_tuple(first_config)).config['configurable']['checkpoint_id'] == (
+            first_id
+        )
+        assert self.cp.get_tuple(clashing).config['configurable']['checkpoint_id'] == second_id
 
-        with self.assertLogs('dapr.ext.langgraph.dapr_checkpointer', 'WARNING'):
-            assert await self.cp.aget_tuple(self.config) is None
+    async def test_checkpoints_saved_under_a_raw_thread_id_are_still_read(self):
+        saved = await self.saved_config()
+        checkpoint_id = saved['configurable']['checkpoint_id']
+        old = {'configurable': {'thread_id': 'a:b', 'checkpoint_ns': 'c'}}
+        # Earlier versions stored such a thread under its raw id.
+        raw_key = f'checkpoint:a:b:c:{checkpoint_id}'
+        stored = self.cp._load_stored(self.state[f'checkpoint:t1::{checkpoint_id}'])
+        stored.update(thread_id='a:b', checkpoint_ns='c')
+        self.state[raw_key] = self.cp.serde.dumps_typed(stored)[1]
+        self.state['checkpoint_latest:a:b:c'] = raw_key.encode()
+        by_id = {'configurable': {**old['configurable'], 'checkpoint_id': checkpoint_id}}
+
+        for config in (old, by_id):
+            assert (await self.cp.aget_tuple(config)).metadata['step'] == 1
+            assert self.cp.get_tuple(config).metadata['step'] == 1
+
+    async def test_a_checkpoint_saved_for_another_thread_under_the_same_key_is_not_returned(self):
+        saved = await self.saved_config()
+        checkpoint_id = saved['configurable']['checkpoint_id']
+        # Earlier versions saved thread "a:b" with namespace "c" under the key that thread "a"
+        # with namespace "b:c" uses now.
+        stored = self.cp._load_stored(self.state[f'checkpoint:t1::{checkpoint_id}'])
+        stored.update(thread_id='a:b', checkpoint_ns='c')
+        key = f'checkpoint:a:b:c:{checkpoint_id}'
+        self.state[key] = self.cp.serde.dumps_typed(stored)[1]
+        self.state['checkpoint_latest:a:b:c'] = key.encode()
+        new = {'configurable': {'thread_id': 'a', 'checkpoint_ns': 'b:c'}}
+        by_id = {'configurable': {**new['configurable'], 'checkpoint_id': checkpoint_id}}
+
+        for config in (new, by_id):
+            assert await self.cp.aget_tuple(config) is None
+            assert self.cp.get_tuple(config) is None
+
+    async def test_aclose_during_an_async_read_does_not_open_a_second_client(self):
+        config = await self.saved_config()
+        self.async_client.close = mock.AsyncMock()
+
+        read = asyncio.create_task(self.cp.aget_tuple(self.config))
+        await asyncio.sleep(0)
+        await self.cp.aclose()
+        checkpoint_tuple = await read
+
+        assert checkpoint_tuple.config == config
+        self.async_client.close.assert_awaited_once()
+        # The read kept the client it started with, it did not open a new one after the close.
+        assert self.async_client_cls.call_count == 1
+
+    async def test_aclose_during_an_async_write_keeps_its_lock(self):
+        config = await self.saved_config()
+        self.async_client.close = mock.AsyncMock()
+
+        write = asyncio.create_task(self.cp.aput_writes(config, [('a', 1)], task_id='task1'))
+        await asyncio.sleep(0)
+        await self.cp.aclose()
+        await write
+
+        assert self.async_client_cls.call_count == 1
+        await self.cp.aclose()
+        assert len(self.cp.get_tuple(config).pending_writes) == 1
 
 
 if __name__ == '__main__':
