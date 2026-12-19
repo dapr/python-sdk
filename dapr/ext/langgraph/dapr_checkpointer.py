@@ -65,7 +65,9 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
     so that a failure leaves the previous checkpoint readable, and repeating the call repairs it.
     The pending writes are updated by read-modify-write, guarded by the state store's etags so
     that writers in other processes are not overwritten. This protection needs a state store that
-    supports etags.
+    supports etags: `put_writes` and `aput_writes` always save with the etag and first-write
+    concurrency, and a store that rejects them raises its error, which is not retried. This has
+    been tested with SQLite and Redis only.
     """
 
     REGISTRY_KEY = 'dapr_checkpoint_registry'
