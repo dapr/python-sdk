@@ -24,6 +24,7 @@ dapr/                        # Core SDK package (single PyPI dist: `pip install 
 ├── serializers/             # JSON and pluggable serializers
 ├── version/                 # Version metadata
 └── ext/                     # Extensions, installable as extras to the base package
+    ├── adk/                 #   Google ADK sessions         ← see dapr/ext/adk/AGENTS.md       (`pip install dapr[adk]`)
     ├── databricks/          #   Databricks Lakeflow sink    ← see dapr/ext/databricks/AGENTS.md (`pip install dapr[databricks]`)
     ├── fastapi/             #   FastAPI integration         ← see dapr/ext/fastapi/AGENTS.md   (`pip install dapr[fastapi]`)
     ├── flask/               #   Flask integration           ← see dapr/ext/flask/AGENTS.md     (`pip install dapr[flask]`)
@@ -63,6 +64,7 @@ Extensions are bundled into the core `dapr` wheel and exposed as installable ext
 | `dapr[fastapi]` | `dapr.ext.fastapi` | FastAPI integration for pub/sub and actors | Moderate |
 | `dapr[flask]` | `dapr.ext.flask` | Flask integration for pub/sub and actors (legacy `flask_dapr` import path is a deprecated shim) | Low |
 | `dapr[langgraph]` | `dapr.ext.langgraph` | LangGraph checkpoint persistence to Dapr state store | Moderate |
+| `dapr[adk]` | `dapr.ext.adk` | Google ADK session service on a Dapr state store (Python 3.11+) | New |
 | `dapr[strands]` | `dapr.ext.strands` | Strands agent session management via Dapr state store | New |
 | `dapr[rag]` | `dapr.ext.rag` | Durable RAG ingestion pipeline on Dapr Workflow (S3/Azure sources, pgvector/Pinecone stores) | New |
 | `dapr[databricks]` | `dapr.ext.databricks` | Databricks Lakeflow streaming sink -> Dapr Workflow | New |
@@ -122,6 +124,7 @@ uv run python -m unittest discover -v ./tests/ext/grpc
 uv run python -m unittest discover -v ./tests/ext/fastapi
 uv run python -m unittest discover -v ./tests/ext/langgraph
 uv run python -m unittest discover -v ./tests/ext/strands
+uv run pytest ./tests/ext/adk   # skipped on Python 3.10, google-adk needs 3.11+
 uv run python -m unittest discover -v ./tests/ext/rag
 uv run python -m unittest discover -v ./tests/ext/databricks
 
@@ -165,7 +168,7 @@ uv run ruff check --fix && uv run ruff format
 uv run mypy
 ```
 
-MyPy checks the `dapr` and `flask_dapr` packages (covering all bundled extensions under `dapr.ext.*`). Proto stubs (`dapr.proto.*`) have errors ignored, and unstubbed third-party libs (`langgraph.*`, `langchain.*`, `strands.*`, `strands_agents.*`, `grpc.aio`) are marked `ignore_missing_imports`. Configuration in `pyproject.toml` under `[tool.mypy]`.
+MyPy checks the `dapr` and `flask_dapr` packages (covering all bundled extensions under `dapr.ext.*`). Proto stubs (`dapr.proto.*`) have errors ignored, and unstubbed third-party libs (`langgraph.*`, `langchain.*`, `strands.*`, `strands_agents.*`, `google.adk.*`, `grpc.aio`) are marked `ignore_missing_imports`. Configuration in `pyproject.toml` under `[tool.mypy]`.
 
 ## Commit and PR conventions
 
