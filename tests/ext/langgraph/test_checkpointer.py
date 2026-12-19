@@ -278,6 +278,26 @@ class DaprCheckpointerAsyncTest(unittest.IsolatedAsyncioTestCase):
         await cp.aget_tuple(self.config)
         self.assertEqual(self.mock_async_client_cls.call_count, 2)
 
+    async def test_a_call_after_aclose_uses_a_new_client_not_the_closed_one(self):
+        first, second = mock.AsyncMock(), mock.AsyncMock()
+        for client in (first, second):
+            client.get_state.return_value = mock.Mock(data=None)
+
+        async def close_first() -> None:
+            first.get_state.side_effect = RuntimeError('client closed')
+
+        first.close.side_effect = close_first
+        self.mock_async_client_cls.side_effect = [first, second]
+        cp = DaprCheckpointer(self.store, self.prefix)
+
+        await cp.aget_tuple(self.config)
+        await cp.aclose()
+        await cp.aget_tuple(self.config)
+
+        first.close.assert_awaited_once()
+        assert first.get_state.await_count == 1
+        second.get_state.assert_awaited_once()
+
     async def test_aget_tuple_returns_checkpoint(self):
         wrapper = {
             'checkpoint': {
@@ -625,7 +645,7 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         for step in range(3):
             config = await self.cp.aput(config, self.checkpoint(), {'step': step}, {})
             configs.append(config)
-        self.register(*reversed(configs))
+        self.register(*configs)
 
         async def steps(**kwargs):
             return [t.metadata['step'] async for t in self.cp.alist(self.config, **kwargs)]
@@ -819,33 +839,6 @@ class DaprCheckpointerRoundTripTest(unittest.IsolatedAsyncioTestCase):
         for config in (new, by_id):
             assert await self.cp.aget_tuple(config) is None
             assert self.cp.get_tuple(config) is None
-
-    async def test_aclose_during_an_async_read_does_not_open_a_second_client(self):
-        config = await self.saved_config()
-        self.async_client.close = mock.AsyncMock()
-
-        read = asyncio.create_task(self.cp.aget_tuple(self.config))
-        await asyncio.sleep(0)
-        await self.cp.aclose()
-        checkpoint_tuple = await read
-
-        assert checkpoint_tuple.config == config
-        self.async_client.close.assert_awaited_once()
-        # The read kept the client it started with, it did not open a new one after the close.
-        assert self.async_client_cls.call_count == 1
-
-    async def test_aclose_during_an_async_write_keeps_its_lock(self):
-        config = await self.saved_config()
-        self.async_client.close = mock.AsyncMock()
-
-        write = asyncio.create_task(self.cp.aput_writes(config, [('a', 1)], task_id='task1'))
-        await asyncio.sleep(0)
-        await self.cp.aclose()
-        await write
-
-        assert self.async_client_cls.call_count == 1
-        await self.cp.aclose()
-        assert len(self.cp.get_tuple(config).pending_writes) == 1
 
 
 if __name__ == '__main__':

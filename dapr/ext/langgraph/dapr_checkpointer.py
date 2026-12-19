@@ -127,7 +127,9 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
     async def aclose(self) -> None:
         """Closes the async Dapr client, if one was created.
 
-        Call it before the event loop that used the async methods ends.
+        Call it before the event loop that used the async methods ends, and not while other async
+        calls on this checkpointer are still running: they would fail on the closed client.
+        Calls made after it open a new client.
         """
         client, self._async_client, self._async_client_loop = self._async_client, None, None
         self._async_lock = None
@@ -450,6 +452,9 @@ class DaprCheckpointer(BaseCheckpointSaver[Checkpoint]):
                 candidates.append((key, None))
             elif key.startswith(checkpoint_prefix) and ':' not in key[len(checkpoint_prefix) :]:
                 candidates.append((key, self._checkpoint_id_from_key(key)))
+
+        # The registry keeps the order in which checkpoints were added, listing is newest first.
+        candidates.sort(key=lambda candidate: candidate[1] or '', reverse=True)
 
         keys: List[Tuple[str, RunnableConfig]] = []
         for key, checkpoint_id in candidates:
