@@ -433,6 +433,16 @@ class DaprClientHelpersTests(unittest.TestCase):
                 'port': 50001,
                 'endpoint': 'dns://myauthority:53/[::1]:50001',
             },
+            # IPv6 zone ID: gRPC only resolves the RFC 6874 '%25' form; urlparse keeps the zone's case
+            {
+                'url': '[fe80::1%25Eth0]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[fe80::1%25Eth0]',
+                'port': 50001,
+                'endpoint': 'dns:[fe80::1%25Eth0]:50001',
+            },
             # IPv6 addresses with dns scheme and authority
             {
                 'url': 'dns://myauthority:53/[2001:db8:1f70::999:de8:7648:6e8]',
