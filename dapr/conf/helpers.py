@@ -68,8 +68,8 @@ class GrpcEndpoint:
             self._hostname = URIParseConfig.DEFAULT_HOSTNAME
             return
 
-        if self._parsed_url.hostname.count(':') == 7:
-            # IPv6 address
+        if ':' in self._parsed_url.hostname:
+            # urlparse strips the brackets from IPv6 literals; gRPC needs them back.
             self._hostname = f'[{self._parsed_url.hostname}]'
             return
 
@@ -131,8 +131,9 @@ class GrpcEndpoint:
     # Prepares the uri string in a specific format for parsing by the urlparse function
     def _preprocess_uri(self, url: str) -> str:
         url_list = url.split(':')
-        if len(url_list) == 3 and '://' not in url:
-            # A URI like dns:mydomain:5000 or vsock:mycid:5000 was used
+        if len(url_list) == 3 and '://' not in url and not url.startswith('['):
+            # A URI like dns:mydomain:5000 or vsock:mycid:5000 was used.
+            # A bare IPv6 literal such as [::1] also splits into 3 parts, hence the '[' guard.
             url = url.replace(':', '://', 1)
         elif (
             len(url_list) >= 2

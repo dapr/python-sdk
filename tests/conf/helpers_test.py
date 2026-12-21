@@ -378,6 +378,71 @@ class DaprClientHelpersTests(unittest.TestCase):
                 'endpoint': 'dns:[2001:db8:1f70::999:de8:7648:6e8]:5000',
             },
             {'url': 'dns:[2001:db8:1f70::999:de8:7648:6e8]:5000?abc=[]', 'error': True},
+            # Compressed IPv6 addresses (fewer than 7 colons)
+            {
+                'url': '[::1]',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[::1]',
+                'port': 443,
+                'endpoint': 'dns:[::1]:443',
+            },
+            {
+                'url': '[::1]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[::1]',
+                'port': 50001,
+                'endpoint': 'dns:[::1]:50001',
+            },
+            {
+                'url': 'dns:[::1]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[::1]',
+                'port': 50001,
+                'endpoint': 'dns:[::1]:50001',
+            },
+            {
+                'url': '[2001:db8::1]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[2001:db8::1]',
+                'port': 50001,
+                'endpoint': 'dns:[2001:db8::1]:50001',
+            },
+            {
+                'url': '[::ffff:127.0.0.1]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[::ffff:127.0.0.1]',
+                'port': 50001,
+                'endpoint': 'dns:[::ffff:127.0.0.1]:50001',
+            },
+            {
+                'url': 'dns://myauthority:53/[::1]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': 'dns',
+                'host': '[::1]',
+                'port': 50001,
+                'endpoint': 'dns://myauthority:53/[::1]:50001',
+            },
+            # IPv6 zone ID: gRPC only resolves the RFC 6874 '%25' form; urlparse keeps the zone's case
+            {
+                'url': '[fe80::1%25Eth0]:50001',
+                'error': False,
+                'secure': False,
+                'scheme': '',
+                'host': '[fe80::1%25Eth0]',
+                'port': 50001,
+                'endpoint': 'dns:[fe80::1%25Eth0]:50001',
+            },
             # IPv6 addresses with dns scheme and authority
             {
                 'url': 'dns://myauthority:53/[2001:db8:1f70::999:de8:7648:6e8]',
@@ -407,9 +472,23 @@ class DaprClientHelpersTests(unittest.TestCase):
                 'port': 5000,
                 'endpoint': 'dns:[2001:db8:1f70::999:de8:7648:6e8]:5000',
             },
+            {
+                'url': 'https://[::1]:5000',
+                'error': False,
+                'secure': True,
+                'scheme': '',
+                'host': '[::1]',
+                'port': 5000,
+                'endpoint': 'dns:[::1]:5000',
+            },
             # Invalid addresses (with path and queries)
             {'url': 'host:5000/v1/dapr', 'error': True},  # Paths are not allowed in grpc endpoints
             {'url': 'host:5000/?a=1', 'error': True},  # Query params not allowed in grpc endpoints
+            # Unbracketed IPv6 and extra colons must fail rather than be bracketed into a wrong target
+            {'url': '2001:db8::1', 'error': True},
+            {'url': '2001:db8::1:50001', 'error': True},
+            {'url': 'dns:host:extra:5000', 'error': True},
+            {'url': 'https://2001:db8::1', 'error': True},
             # Invalid scheme
             {'url': 'inv-scheme://myhost', 'error': True},
             {'url': 'inv-scheme:myhost:5000', 'error': True},
