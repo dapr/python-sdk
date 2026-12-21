@@ -484,6 +484,11 @@ class DaprClientHelpersTests(unittest.TestCase):
             # Invalid addresses (with path and queries)
             {'url': 'host:5000/v1/dapr', 'error': True},  # Paths are not allowed in grpc endpoints
             {'url': 'host:5000/?a=1', 'error': True},  # Query params not allowed in grpc endpoints
+            # Unbracketed IPv6 and extra colons must fail rather than be bracketed into a wrong target
+            {'url': '2001:db8::1', 'error': True},
+            {'url': '2001:db8::1:50001', 'error': True},
+            {'url': 'dns:host:extra:5000', 'error': True},
+            {'url': 'https://2001:db8::1', 'error': True},
             # Invalid scheme
             {'url': 'inv-scheme://myhost', 'error': True},
             {'url': 'inv-scheme:myhost:5000', 'error': True},
