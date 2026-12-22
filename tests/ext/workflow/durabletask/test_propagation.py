@@ -361,6 +361,17 @@ def test_from_proto_round_trip_preserves_events():
     assert ph.get_app_ids() == ['appA', 'appB']
 
 
+def test_from_proto_accepts_start_event_only_scope():
+    ph = PropagatedHistory.from_proto(
+        pb.PropagatedHistory(
+            scope=pb.HISTORY_PROPAGATION_SCOPE_START_EVENT_ONLY,
+            chunks=[_make_chunk('appA', 'wf-001', 'Parent', [_execution_started('Parent')])],
+        )
+    )
+    assert ph is not None
+    assert ph.scope == PropagationScope.START_EVENT_ONLY
+
+
 def test_from_proto_handles_empty_chunks():
     proto = pb.PropagatedHistory(
         scope=pb.HISTORY_PROPAGATION_SCOPE_NONE,

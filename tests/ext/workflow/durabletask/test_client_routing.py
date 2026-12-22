@@ -14,6 +14,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import dapr.ext.workflow._durabletask.internal.protos as pb
+from dapr.ext.workflow import OrderingFailurePolicy, WorkflowOrdering
 from dapr.ext.workflow._durabletask.aio.client import AsyncTaskHubGrpcClient
 from dapr.ext.workflow._durabletask.client import TaskHubGrpcClient, new_task_router
 
@@ -193,3 +194,26 @@ async def test_async_client_no_router_when_app_id_none():
 
     await hub_client.purge_orchestration(INSTANCE_ID)
     assert not _sent_request(stub.PurgeInstances).HasField('router')
+
+
+def test_sync_client_sends_ordering():
+    hub_client = _make_sync_client()
+    ordering = WorkflowOrdering('customer-orders', OrderingFailurePolicy.BLOCK).to_proto()
+
+    hub_client.schedule_new_orchestration('wf', ordering=ordering)
+    keyed = _sent_request(hub_client._stub.StartInstance)
+    hub_client.schedule_new_orchestration('wf')
+    unkeyed = _sent_request(hub_client._stub.StartInstance)
+
+    assert keyed.ordering.key == 'customer-orders'
+    assert keyed.ordering.onPredecessorFailure == pb.ORDERING_FAILURE_POLICY_BLOCK
+    assert not unkeyed.HasField('ordering')
+
+
+async def test_async_client_sends_ordering():
+    hub_client = _make_async_client()
+    ordering = WorkflowOrdering('customer-orders', OrderingFailurePolicy.BLOCK).to_proto()
+
+    await hub_client.schedule_new_orchestration('wf', ordering=ordering)
+
+    assert _sent_request(hub_client._stub.StartInstance).ordering.key == 'customer-orders'
