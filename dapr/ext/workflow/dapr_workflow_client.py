@@ -251,7 +251,8 @@ class DaprWorkflowClient:
         of the app that owns the schedule and the fire time is formatted as
         ``20060102T150405Z`` (UTC). So the runs of a schedule are the instances
         whose ID starts with ``"<name>_<owner>_"``: list them with
-        ``iter_workflow_instance_ids`` and its ``instance_id_prefix``.
+        ``iter_workflow_instance_ids`` and its ``instance_id_prefix``, on a client
+        of the app that hosts the runs (``app_id`` when it is set).
 
         Args:
             name: The schedule's name, unique within the app: 1 to 30 letters,
@@ -284,6 +285,7 @@ class DaprWorkflowClient:
             time after now.
 
         Raises:
+            ValueError: If repeats is given and is not between 1 and 4294967295.
             grpc.RpcError: With code INVALID_ARGUMENT if the runtime rejects an
             argument, ALREADY_EXISTS if the name is taken and overwrite is false,
             FAILED_PRECONDITION if no workflow worker is connected for the app,

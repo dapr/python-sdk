@@ -217,7 +217,13 @@ def _new_create_schedule_request(
     overwrite: bool,
     skip_missed: bool,
 ) -> pb.CreateWorkflowScheduleRequest:
-    """Build a CreateWorkflowSchedule request. The runtime validates every field."""
+    """Build a CreateWorkflowSchedule request. The runtime validates the other fields.
+
+    Raises:
+        ValueError: If repeats is given and is not between 1 and the uint32 the wire allows.
+    """
+    if repeats is not None and not 1 <= repeats <= _MAX_UINT32:
+        raise ValueError(f'repeats must be between 1 and {_MAX_UINT32}, got {repeats}.')
     workflow_schedule = pb.WorkflowSchedule(
         name=name,
         workflowName=workflow_name,

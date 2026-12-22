@@ -332,6 +332,13 @@ class WorkflowScheduleClientTest(unittest.TestCase):
         self.assertFalse(req.HasField('continuationToken'))
         self.assertEqual(WorkflowSchedulePage(schedules=[], continuation_token=None), page)
 
+    def test_create_rejects_repeats_the_wire_cannot_carry(self):
+        for repeats in (0, -1, 2**32):
+            with self.subTest(repeats=repeats), self.assertRaisesRegex(ValueError, 'repeats'):
+                self.client.create_workflow_schedule('nightly', 'report', '@daily', repeats=repeats)
+
+        self.stub.CreateWorkflowSchedule.assert_not_called()
+
     def test_list_rejects_a_zero_page_size(self):
         """The runtime pages schedules like instance IDs, so 0 reaches the state store."""
         with self.assertRaises(ValueError):
@@ -405,6 +412,15 @@ class AsyncWorkflowScheduleClientTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('"eu"', req.schedule.input.value)
         self.assertEqual(2, req.schedule.repeats)
         self.assertTrue(req.schedule.skipMissed)
+
+    async def test_create_rejects_repeats_the_wire_cannot_carry(self):
+        for repeats in (0, -1, 2**32):
+            with self.subTest(repeats=repeats), self.assertRaisesRegex(ValueError, 'repeats'):
+                await self.client.create_workflow_schedule(
+                    'nightly', 'report', '@daily', repeats=repeats
+                )
+
+        self.stub.CreateWorkflowSchedule.assert_not_called()
 
     async def test_get_returns_the_converted_schedule(self):
         self.stub.GetWorkflowSchedule.return_value = pb.GetWorkflowScheduleResponse(
