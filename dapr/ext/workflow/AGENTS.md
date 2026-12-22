@@ -91,6 +91,7 @@ from dapr.ext.workflow import (
     when_any,  # Race combinator — wait for first task
     alternate_name,  # Decorator to set a custom registration name
     RetryPolicy,  # Retry config for activities/child workflows
+    NonRetryableError,  # Raise from an activity to fail it at once, skipping its RetryPolicy
     PriorityLevel,  # Enum: UNSPECIFIED, BACKGROUND, LOW, NORMAL, HIGH, CRITICAL
     WorkflowHistoryEvent,  # One event from an instance's execution history
     WorkflowHistoryEventType,  # Enum of history event kinds; unknown ones map to UNKNOWN
