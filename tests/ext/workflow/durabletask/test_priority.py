@@ -61,7 +61,7 @@ def test_priority_levels_match_the_proto_enum():
     assert len(PriorityLevel) == len(pb.PriorityLevel.values())
 
 
-@pytest.mark.parametrize('level', [None, PriorityLevel.UNSPECIFIED, 0])
+@pytest.mark.parametrize('level', [None, PriorityLevel.UNSPECIFIED])
 def test_new_priority_leaves_an_unset_level_unset(level):
     assert new_priority(level) is None
 
@@ -75,16 +75,13 @@ def test_new_priority_carries_each_level(level):
     assert priority_pb.priorityLevel == level.value
 
 
-def test_new_priority_accepts_the_proto_value_of_a_level():
-    priority_pb = new_priority(pb.PRIORITY_LEVEL_HIGH)  # type: ignore[arg-type]
-
-    assert priority_pb is not None
-    assert priority_pb.priorityLevel == pb.PRIORITY_LEVEL_HIGH
-
-
-@pytest.mark.parametrize('level', [UNKNOWN_LEVEL, -1, 'HIGH', True, 4.0])
-def test_new_priority_rejects_an_unknown_level(level):
-    with pytest.raises(ValueError, match='unknown priority level'):
+@pytest.mark.parametrize(
+    'level',
+    [UNKNOWN_LEVEL, -1, 0, pb.PRIORITY_LEVEL_HIGH, 'HIGH', True, False, 4.0],
+    ids=['unknown-int', 'negative', 'zero', 'proto-int', 'name', 'true', 'false', 'float'],
+)
+def test_new_priority_rejects_anything_but_a_priority_level(level):
+    with pytest.raises(ValueError, match='must be a PriorityLevel'):
         new_priority(level)
 
 
@@ -161,7 +158,7 @@ def test_a_call_with_an_unknown_level_fails_the_workflow(call):
     complete_action = actions[0].completeWorkflow
     assert complete_action.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
     assert complete_action.failureDetails.errorType == 'ValueError'
-    assert 'unknown priority level' in complete_action.failureDetails.errorMessage
+    assert 'must be a PriorityLevel' in complete_action.failureDetails.errorMessage
 
 
 def test_a_rejected_call_does_not_shift_later_ids():
@@ -287,7 +284,7 @@ def test_sync_client_sends_the_start_priority():
 def test_sync_client_rejects_an_unknown_start_level_before_sending():
     hub_client = _make_sync_client()
 
-    with pytest.raises(ValueError, match='unknown priority level'):
+    with pytest.raises(ValueError, match='must be a PriorityLevel'):
         hub_client.schedule_new_orchestration('wf', priority=UNKNOWN_LEVEL)
     hub_client._stub.StartInstance.assert_not_called()
 
@@ -311,6 +308,6 @@ async def test_async_client_sends_the_start_priority():
 async def test_async_client_rejects_an_unknown_start_level_before_sending():
     hub_client = _make_async_client()
 
-    with pytest.raises(ValueError, match='unknown priority level'):
+    with pytest.raises(ValueError, match='must be a PriorityLevel'):
         await hub_client.schedule_new_orchestration('wf', priority=UNKNOWN_LEVEL)
     hub_client._stub.StartInstance.assert_not_called()

@@ -45,29 +45,24 @@ class PriorityLevel(Enum):
 
 
 def new_priority(level: PriorityLevel | None) -> pb.Priority | None:
-    """Builds the ``Priority`` message for a level, rejecting an unknown one.
+    """Builds the ``Priority`` message for a level, rejecting anything else.
 
     Args:
-        level: A ``PriorityLevel``, or the integer value of one.
+        level: A ``PriorityLevel``, or ``None``.
 
     Returns:
         The message to send, or ``None`` when ``level`` is ``None`` or
         ``UNSPECIFIED``, so that the field stays unset.
 
     Raises:
-        ValueError: ``level`` is not one of the ``PriorityLevel`` values. The
-            runtime would drop such a level on a call as if it were unset, so
-            it is refused here before anything is sent.
+        ValueError: ``level`` is not a ``PriorityLevel``, including the int value
+            of one. The runtime would drop an unknown level on a call as if it
+            were unset, so it is refused here before anything is sent.
     """
     if level is None:
         return None
-    # Enum lookup goes by equality, so 4.0 or True would otherwise pass as a level.
-    if isinstance(level, bool) or not isinstance(level, (PriorityLevel, int)):
-        raise ValueError(f'unknown priority level {level!r}')
-    try:
-        level_known = PriorityLevel(level)
-    except ValueError as err:
-        raise ValueError(f'unknown priority level {level!r}') from err
-    if level_known is PriorityLevel.UNSPECIFIED:
+    if not isinstance(level, PriorityLevel):
+        raise ValueError(f'priority must be a PriorityLevel, got {level!r}')
+    if level is PriorityLevel.UNSPECIFIED:
         return None
-    return pb.Priority(priorityLevel=level_known.value)
+    return pb.Priority(priorityLevel=level.value)
