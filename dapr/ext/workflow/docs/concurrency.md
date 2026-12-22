@@ -8,7 +8,7 @@ Sizing notes for the worker's concurrency knobs.
 | --- | --- | --- |
 | `maximum_concurrent_activity_work_items` | `100 × cpu_count` | Async semaphore cap on in-flight activity work items. |
 | `maximum_concurrent_orchestration_work_items` | `100 × cpu_count` | Same, for orchestrations. |
-| `maximum_thread_pool_workers` | `cpu_count + 4` | Size of each of the worker's two thread pools. Sync activities and async-activity gRPC response sends share one; orchestrator work items run on the other. |
+| `maximum_thread_pool_workers` | `cpu_count + 4` | Size of each of the worker's three thread pools. Sync activities and async-activity gRPC response sends share one; orchestrator work items run on the second; retries of result reports that failed run on the third. |
 
 A `def` activity consumes a semaphore slot **and** a thread pool worker. An
 `async def` activity consumes only a semaphore slot.
@@ -46,11 +46,19 @@ backpressure.
 
 ## Sizing the thread pool
 
-`maximum_thread_pool_workers` sizes two pools: the activity pool described below,
-and a separate pool for orchestrator work items, so blocked activities cannot starve
-orchestrations. A worker can therefore start up to `2 × maximum_thread_pool_workers`
-threads (`2 × (cpu_count + 4)` by default); count both when sizing for memory or a
-thread limit.
+`maximum_thread_pool_workers` sizes three pools: the activity pool described below,
+a separate pool for orchestrator work items, so blocked activities cannot starve
+orchestrations, and a pool for retries of result reports that failed. A worker can
+therefore start up to `3 × maximum_thread_pool_workers` threads (`3 × (cpu_count + 4)`
+by default), plus one timer thread for the retries; count all of them when sizing for
+memory or a thread limit. The retry pool starts its threads only when a report fails.
+
+A result report that fails is retried for up to a minute (see the workflow
+extension's `AGENTS.md`). Only its first attempt runs on the thread that ran the
+work, and with a sidecar that cannot be reached it holds that thread for up to its
+30s deadline. The retries wait on the timer thread and run on their own pool, so a
+report that keeps failing holds a thread of the activity or orchestrator pools for
+that first attempt only, not for the minute of retries.
 
 The activity pool has two uses.
 

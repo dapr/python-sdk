@@ -17,6 +17,7 @@ of full vs delta work items with a GetInstanceHistory fallback on a cache miss.
 """
 
 from typing import Union, cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -101,6 +102,25 @@ def test_get_put_delete_reset():
     cache.put('b', _events(1))
     cache.reset()
     assert cache.get('b') is None
+
+
+def test_write_of_a_generation_before_the_last_reset_is_dropped():
+    """A turn that outlived its stream must not write into the next stream's cache."""
+    cache = _WorkflowHistoryCache()
+    generation_old = cache.generation()
+    cache.reset()
+    generation_new = cache.generation()
+
+    cache.put('a', _events(3), generation_old)
+    assert cache.get('a') is None
+
+    cache.put('a', _events(2), generation_new)
+    cache.delete('a', generation_old)
+    cached = cache.get('a')
+    assert cached is not None and len(cached) == 2
+
+    cache.delete('a', generation_new)
+    assert cache.get('a') is None
 
 
 def test_count_cap_evicts_lru():
@@ -273,11 +293,8 @@ def test_fetch_failure_tears_down_stream_instead_of_failing_the_workflow():
     stub = _FailingHistoryStub()
     req = pb.WorkflowRequest(instanceId='a', pastEvents=_events(3))
     req.cachedHistory.eventCount = 5
-    teardown_calls = 0
-
-    def teardown_stream() -> None:
-        nonlocal teardown_calls
-        teardown_calls += 1
+    teardown_stream = MagicMock()
+    teardown_stream.stream_ended.return_value = False
 
     _connect(worker, stub)
     worker._execute_orchestrator(
@@ -286,7 +303,7 @@ def test_fetch_failure_tears_down_stream_instead_of_failing_the_workflow():
         teardown_stream,
     )
 
-    assert teardown_calls == 1
+    teardown_stream.assert_called_once()
     assert stub.responses == []  # no response at all, so the sidecar re-dispatches
 
 
