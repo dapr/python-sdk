@@ -30,6 +30,7 @@ mock_create_timer = 'create_timer'
 mock_call_activity = 'call_activity'
 mock_call_sub_orchestrator = 'call_sub_orchestrator'
 mock_custom_status = 'custom_status'
+mock_detached_instance_id = 'detached001'
 
 
 class FakeOrchestrationContext:
@@ -48,6 +49,10 @@ class FakeOrchestrationContext:
         self, orchestrator, input, instance_id, app_id, retry_policy=None, propagation=None
     ):
         return mock_call_sub_orchestrator
+
+    def schedule_new_detached_workflow(self, orchestrator, input, instance_id, start_at, app_id):
+        self.detached_call = (orchestrator, input, instance_id, start_at, app_id)
+        return mock_detached_instance_id
 
     def set_custom_status(self, custom_status):
         self.custom_status = custom_status
@@ -83,6 +88,27 @@ class DaprWorkflowContextTest(unittest.TestCase):
 
             dapr_wf_ctx.set_custom_status(mock_custom_status)
             assert fakeContext.custom_status == mock_custom_status
+
+    def test_schedule_new_detached_workflow_delegates_to_inner_context(self):
+        fake_context = FakeOrchestrationContext()
+        dapr_wf_ctx = DaprWorkflowContext(fake_context)
+
+        by_name_id = dapr_wf_ctx.schedule_new_detached_workflow(
+            'other_wf', input=1, instance_id='id-1', start_at=mock_date_time, app_id='app'
+        )
+        assert by_name_id == mock_detached_instance_id
+        assert fake_context.detached_call == ('other_wf', 1, 'id-1', mock_date_time, 'app')
+
+        by_function_id = dapr_wf_ctx.schedule_new_detached_workflow(self.mock_client_child_wf)
+        assert by_function_id == mock_detached_instance_id
+        assert fake_context.detached_call == ('mock_client_child_wf', None, None, None, None)
+
+        self.mock_client_child_wf.__func__._dapr_alternate_name = 'registered_name'
+        try:
+            dapr_wf_ctx.schedule_new_detached_workflow(self.mock_client_child_wf)
+        finally:
+            del self.mock_client_child_wf.__func__._dapr_alternate_name
+        assert fake_context.detached_call[0] == 'registered_name'
 
     def test_get_propagated_history_proxies_inner_context(self):
         with mock.patch(

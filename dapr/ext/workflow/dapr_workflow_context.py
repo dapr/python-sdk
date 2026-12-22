@@ -155,6 +155,28 @@ class DaprWorkflowContext(WorkflowContext):
             propagation=propagation,
         )
 
+    def schedule_new_detached_workflow(
+        self,
+        workflow: Workflow | str,
+        *,
+        input: TInput | None = None,
+        instance_id: str | None = None,
+        start_at: datetime | None = None,
+        app_id: str | None = None,
+    ) -> str:
+        if isinstance(workflow, str):
+            workflow_name = workflow
+        else:
+            workflow_name = getattr(workflow, '_dapr_alternate_name', workflow.__name__)
+        self._logger.debug(f'{self.instance_id}: Scheduling detached workflow {workflow_name}')
+        return self.__obj.schedule_new_detached_workflow(
+            workflow_name,
+            input=input,
+            instance_id=instance_id,
+            start_at=start_at,
+            app_id=app_id,
+        )
+
     def get_propagated_history(self) -> Optional[PropagatedHistory]:
         return self.__obj.get_propagated_history()
 

@@ -94,6 +94,18 @@ def new_child_workflow_created_event(
     )
 
 
+def new_detached_workflow_created_event(
+    event_id: int, instance_id: str, name: str = ''
+) -> pb.HistoryEvent:
+    return pb.HistoryEvent(
+        eventId=event_id,
+        timestamp=timestamp_pb2.Timestamp(),
+        detachedWorkflowInstanceCreated=pb.DetachedWorkflowInstanceCreatedEvent(
+            instanceId=instance_id, name=name
+        ),
+    )
+
+
 def new_child_workflow_completed_event(
     event_id: int, encoded_output: Optional[str] = None
 ) -> pb.HistoryEvent:
@@ -242,6 +254,27 @@ def new_create_child_workflow_action(
     return pb.WorkflowAction(
         id=id,
         createChildWorkflow=child,
+        router=router,
+    )
+
+
+def new_create_detached_workflow_action(
+    id: int,
+    name: str,
+    instance_id: str,
+    encoded_input: str | None,
+    scheduled_start: datetime | None = None,
+    router: pb.TaskRouter | None = None,
+) -> pb.WorkflowAction:
+    detached = pb.CreateDetachedWorkflowAction(
+        name=name,
+        instanceId=instance_id,
+        input=get_string_value(encoded_input),
+        scheduledStartTimestamp=new_timestamp(scheduled_start) if scheduled_start else None,
+    )
+    return pb.WorkflowAction(
+        id=id,
+        createDetachedWorkflow=detached,
         router=router,
     )
 
