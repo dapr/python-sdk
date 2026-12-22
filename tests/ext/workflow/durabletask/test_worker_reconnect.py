@@ -407,6 +407,29 @@ def test_stream_that_fails_to_open_every_time_is_not_retried_in_a_loop(
     assert opens_failed <= 4, f'{opens_failed} opens failed in about 1s'
 
 
+def test_stream_that_fails_to_open_waits_only_the_reconnect_delay(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Hello before each open succeeds, so the backoff for a sidecar that cannot be reached
+    does not add to the delay after an open that failed."""
+    worker = _worker()
+    stub = _SidecarStub(worker, open_errors=[_RpcError(grpc.StatusCode.UNAVAILABLE)] * 4)
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch('dapr.ext.workflow._durabletask.worker._TEARDOWN_RECONNECT_JITTER', 0.0),
+    ):
+        started_at = time.monotonic()
+        with _running_without_waiting(worker, stub, reconnect_delay=0.1):
+            assert _wait_until(lambda: stub.streams_opened == 1, timeout=10)
+            waited = time.monotonic() - started_at
+
+    # 0.1s, 0.2s, 0.4s and 0.8s after the four opens that failed. The backoff after a Hello
+    # that fails waits 2s or more each time.
+    assert 1.5 <= waited < 3.0, f'the stream opened after {waited:.2f}s'
+    assert 'Connection failed' not in caplog.text
+
+
 def test_stream_that_fails_to_open_is_retried_on_the_one_channel() -> None:
     worker = _worker()
     stub = _SidecarStub(worker, open_errors=[_RpcError(grpc.StatusCode.UNAVAILABLE)])
