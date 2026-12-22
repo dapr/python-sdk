@@ -3058,6 +3058,55 @@ def test_detached_workflow_replay_ignores_duplicate_event_id():
     assert actions[0].scheduleTask.input.value == json.dumps(['original-0', 'original-1'])
 
 
+def test_detached_workflow_replay_matches_spawns_recorded_out_of_order():
+    """Tests that a retried partial dispatch, which records an earlier spawn after a later
+    one, still gives each call the instance ID recorded for its own event ID"""
+
+    def dummy_activity(ctx, _):
+        pass
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        first_id = ctx.schedule_new_detached_workflow('detached')
+        second_id = ctx.schedule_new_detached_workflow('detached')
+        yield ctx.call_activity(dummy_activity, input=[first_id, second_id])
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    old_events = _detached_started_events(orchestrator_name, 'rerun-456') + [
+        helpers.new_detached_workflow_created_event(2, 'original-1'),
+        helpers.new_detached_workflow_created_event(1, 'original-0'),
+    ]
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    actions = executor.execute(
+        'rerun-456', old_events, [helpers.new_workflow_started_event()]
+    ).actions
+
+    assert len(actions) == 1
+    assert actions[0].scheduleTask.input.value == json.dumps(['original-0', 'original-1'])
+
+
+def test_detached_workflow_spawn_then_fail():
+    """Tests that a spawn made before the workflow fails in the same turn is sent with the
+    failure, since the call already returned its instance ID"""
+
+    def orchestrator(ctx: task.OrchestrationContext, _):
+        ctx.schedule_new_detached_workflow('detached')
+        raise ValueError('failed after the spawn')
+
+    registry = worker._Registry()
+    orchestrator_name = registry.add_orchestrator(orchestrator)
+
+    executor = worker._OrchestrationExecutor(registry, TEST_LOGGER)
+    result = executor.execute(TEST_INSTANCE_ID, [], _detached_started_events(orchestrator_name))
+    actions = result.actions
+
+    assert len(actions) == 2
+    assert actions[0].id == 1
+    assert actions[0].createDetachedWorkflow.instanceId == f'{TEST_INSTANCE_ID}-0'
+    assert actions[1].completeWorkflow.workflowStatus == pb.ORCHESTRATION_STATUS_FAILED
+
+
 def test_nondeterminism_detached_workflow_name_mismatch_after_return():
     """Tests that a workflow that spawns and returns still fails when history records a
     different workflow name: the failure replaces the completion and the spawn"""

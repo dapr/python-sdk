@@ -207,7 +207,8 @@ class OrchestrationContext(ABC):
 
         Unlike `call_sub_orchestrator`, the new instance has no parent: its result
         and failures do not flow back, and the instance ID is returned right away
-        instead of a task to yield.
+        instead of a task to yield. The spawn is sent with this turn's other
+        actions, also when the workflow completes or fails in the same turn.
 
         On replay, the Nth call returns the instance ID that history recorded for
         the Nth detached spawn, even when `instance_id` is given. A rerun of this
@@ -219,7 +220,13 @@ class OrchestrationContext(ABC):
             input: The optional JSON-serializable input for the new instance.
             instance_id: The ID of the new instance. Defaults to
                 `<this instance ID>-<n>`, where n counts the default-ID calls made
-                so far in this execution. An empty string is rejected.
+                so far in this execution. The count restarts after
+                `continue_as_new`, so default IDs repeat in the new generation: if
+                an instance with that ID is still running, the new one is not
+                started (the runtime logs a warning and this workflow is not
+                told), and a completed one is replaced. Pass an `instance_id` that
+                is unique per execution when spawning across `continue_as_new`.
+                An empty string is rejected.
             start_at: The optional time at which the new instance should start.
             app_id: The app ID that will run the new instance. Defaults to the
                 app running this orchestration.

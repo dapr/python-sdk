@@ -1630,7 +1630,15 @@ class _RuntimeOrchestrationContext(
             return
 
         self._is_complete = True
-        self._pending_actions.clear()  # Cancel any pending actions
+        # Cancel any pending actions, except a detached spawn: its call already returned
+        # the instance ID, so it is sent with the failure. A replay mismatch sends only the
+        # failure, since the other actions can repeat what history already has.
+        keep_detached = not isinstance(ex, task.NonDeterminismError)
+        self._pending_actions = {
+            id: action
+            for id, action in self._pending_actions.items()
+            if keep_detached and action.HasField('createDetachedWorkflow')
+        }
         self._completion_status = pb.ORCHESTRATION_STATUS_FAILED
 
         action = ph.new_complete_workflow_action(
