@@ -230,6 +230,10 @@ class _UnreportableResult(Exception):
     """
 
 
+class _ReportRetryUnavailable(Exception):
+    """Thrown into a report at a retry delay that cannot be waited out, so the report ends."""
+
+
 class ReportRejected(_UnreportableResult):
     """The sidecar refused a result as invalid, so sending it again cannot succeed."""
 
@@ -423,22 +427,27 @@ class _ReportRetryScheduler:
         self._pool: ThreadPoolExecutor | None = None
         self._stopping = False
 
-    def call_later(self, delay: float, retry: Callable[[], None]) -> None:
+    def call_later(self, delay: float, retry: Callable[[], None]) -> bool:
         """Runs ``retry`` on the retry pool once ``delay`` seconds have passed.
 
         While the scheduler stops, or once the worker has stopped, ``retry`` runs at once on
         the calling thread instead, and gives up.
+
+        Returns:
+            False when the timer thread could not start, and ``retry`` will not run.
         """
         with self._condition:
             # Gotcha: checked under the lock, which stop() takes only after the worker's stop
             # began, so a retry either is in the queue that stop() runs, or sees the stop here.
             if not self._stopping and not self._worker_stopped():
+                if not self._start_timer():
+                    return False
                 due_at = time.monotonic() + delay
                 heapq.heappush(self._due, (due_at, next(self._sequence), retry))
-                self._start_timer()
                 self._condition.notify()
-                return
+                return True
         self._run(retry)
+        return True
 
     def stop(self) -> None:
         """Runs every retry that still waits at once, so that each sees the worker stop.
@@ -462,10 +471,15 @@ class _ReportRetryScheduler:
             self._pool = None
             self._stopping = False
 
-    def _start_timer(self) -> None:
-        """Starts the timer thread and the retry pool, if they do not run yet."""
+    def _start_timer(self) -> bool:
+        """Starts the timer thread and the retry pool, if they do not run yet.
+
+        Returns:
+            Whether the timer runs. It does not when its thread could not start, as at the
+            process's thread limit; the next retry tries again.
+        """
         if self._timer is not None:
-            return
+            return True
         pool = ThreadPoolExecutor(
             max_workers=self._max_workers, thread_name_prefix='DurableTask-ReportRetry'
         )
@@ -475,9 +489,17 @@ class _ReportRetryScheduler:
             name='DurableTask-ReportRetryTimer',
             daemon=True,
         )
+        try:
+            timer.start()
+        except RuntimeError as start_error:
+            pool.shutdown(wait=False)
+            self._logger.error(f'Could not start the report retry timer: {start_error}')
+            return False
+        # Gotcha: set only once the thread runs. stop() joins it, and no later retry starts a
+        # timer while one is set.
         self._pool = pool
         self._timer = timer
-        timer.start()
+        return True
 
     def _run_timer(self, pool: ThreadPoolExecutor) -> None:
         while True:
@@ -485,11 +507,13 @@ class _ReportRetryScheduler:
                 retry = self._wait_for_due()
             if retry is None:
                 return
+            retry_once = _RunOnce(retry)
             try:
-                pool.submit(self._run, retry)
+                pool.submit(self._run, retry_once)
             except RuntimeError:
-                # stop() gave up waiting for this timer and shut its pool down.
-                self._run(retry)
+                # stop() gave up waiting for this timer and shut its pool down, or the pool
+                # could not start a thread, which leaves the retry in its queue as well.
+                self._run(retry_once)
 
     def _wait_for_due(self) -> Callable[[], None] | None:
         """Waits for the next retry that is due, or for any retry once stopping.
@@ -513,6 +537,19 @@ class _ReportRetryScheduler:
             retry()
         except Exception as retry_error:
             self._logger.exception(f'A report retry failed: {retry_error}')
+
+
+class _RunOnce:
+    """Runs a retry on its first call only, for a retry that two threads may both hold."""
+
+    def __init__(self, retry: Callable[[], None]) -> None:
+        self._retry = retry
+        self._claimed = threading.Lock()
+
+    def __call__(self) -> None:
+        if not self._claimed.acquire(blocking=False):
+            return
+        self._retry()
 
 
 @dataclass
@@ -549,6 +586,7 @@ class _StreamTeardown:
         self._finished = False
         self._finished_before_stop = False
         self._activity_tasks: set[asyncio.Task] = set()
+        self._activity_tasks_cancelled_on_stop: set[asyncio.Task] = set()
 
     def stream_ended(self) -> bool:
         """Whether the stream ended, was torn down or is no longer the worker's stream.
@@ -578,13 +616,9 @@ class _StreamTeardown:
             self._finished_before_stop = True
         self._worker._stream_finished = self._stream
 
-    def work_cancelled(self) -> bool:
-        """Whether ``cancel_work`` ran: the sidecar runs the work of the stream again."""
-        return self._work_cancelled
-
     @contextlib.contextmanager
     def cancels_current_task(self) -> Iterator[None]:
-        """Has ``cancel_work`` cancel the asyncio task that runs the block.
+        """Has ``cancel_work`` and ``cancel_activities_on_stop`` cancel the task of the block.
 
         For the run of an async activity, on the worker's event loop.
         """
@@ -618,6 +652,27 @@ class _StreamTeardown:
                 f'Cancelled {len(activity_tasks)} async activities whose work-item stream '
                 'closed: the sidecar will re-dispatch them.'
             )
+
+    def cancel_activities_on_stop(self) -> None:
+        """Cancels the async activities that run, as the worker stops.
+
+        Unlike ``cancel_work``, the results of other work in flight still go out while stop()
+        drains the channel. Called on the worker's event loop.
+        """
+        activity_tasks = list(self._activity_tasks)
+        self._activity_tasks_cancelled_on_stop.update(activity_tasks)
+        for activity_task in activity_tasks:
+            activity_task.cancel()
+
+    def current_activity_cancelled(self) -> bool:
+        """Whether the worker cancelled the async activity of the current task.
+
+        It did when the stream closed (``cancel_work``), or when the worker stopped while the
+        activity ran (``cancel_activities_on_stop``). The sidecar runs the activity again.
+        """
+        activity_task = asyncio.current_task()
+        cancelled_on_stop = activity_task in self._activity_tasks_cancelled_on_stop
+        return self._work_cancelled or cancelled_on_stop
 
     def __call__(self, report_first_sent_at: float | None = None) -> None:
         """Ends the stream.
@@ -1108,7 +1163,7 @@ class TaskHubGrpcWorker:
         connected = False
         stream_opened_at = time.monotonic()
         teardown_stream: _StreamTeardown | None = None
-        current_reader_thread = None
+        current_reader_thread: threading.Thread | None = None
         conn_retry_count = 0
         conn_max_retry_delay = 15
 
@@ -1318,18 +1373,18 @@ class TaskHubGrpcWorker:
                 # Daemon threads exit immediately when the main program exits, which prevents
                 # cleanup of gRPC channel resources and OTel interceptors. Non-daemon threads
                 # block shutdown until they complete, ensuring all resources are properly closed.
-                current_reader_thread = threading.Thread(
+                reader_thread = threading.Thread(
                     target=stream_reader,
                     args=(self._response_stream, work_item_queue, teardown_stream),
                     daemon=False,
                     name='StreamReader',
                 )
-
-                try:
-                    current_reader_thread.start()
-                    self._stream_ready.set()
-                except Exception:
-                    raise
+                # Gotcha: kept only once it runs, as disconnect() joins it. A thread that fails
+                # to start, as at the process's thread limit, would make that join raise and
+                # end the run loop.
+                reader_thread.start()
+                current_reader_thread = reader_thread
+                self._stream_ready.set()
 
                 loop = asyncio.get_running_loop()
                 if self._keepalive_interval > 0:
@@ -1393,7 +1448,7 @@ class TaskHubGrpcWorker:
                             break
                         disconnect()
                         raise e
-                current_reader_thread.join(timeout=1)
+                reader_thread.join(timeout=1)
                 await self._cancel_keepalive(keepalive_task)
 
                 if self._shutdown.is_set():
@@ -1458,6 +1513,11 @@ class TaskHubGrpcWorker:
         disconnect()
         self._logger.info('No longer listening for work items')
 
+        # Gotcha: cancelling worker_task cancels the async activities that run. Each must know
+        # the cancellation was the worker's, or an outcome it returns or raises while it
+        # cleans up would be reported, and the sidecar runs it again.
+        if teardown_stream is not None:
+            teardown_stream.cancel_activities_on_stop()
         # Cancel worker_task to ensure shutdown completes even if tasks are still running
         worker_task.cancel()
         try:
@@ -1686,12 +1746,19 @@ class TaskHubGrpcWorker:
     def _advance_report(
         self, report_steps: _ReportSteps, stub: stubs.TaskHubSidecarServiceStub, what: str
     ) -> None:
-        """Runs a report up to its next retry delay, and schedules the attempt after it."""
+        """Runs a report up to its next retry delay, and schedules the attempt after it.
+
+        A retry that cannot be scheduled ends the report as one out of time does: its stream
+        is ended, so the sidecar runs the work again.
+        """
         retry_delay = next(report_steps, None)
         if retry_delay is None:
             return
         retry = functools.partial(self._resume_report, report_steps, stub, what)
-        self._report_retries.call_later(retry_delay, retry)
+        if self._report_retries.call_later(retry_delay, retry):
+            return
+        with contextlib.suppress(StopIteration):
+            report_steps.throw(_ReportRetryUnavailable())
 
     def _resume_report(
         self,
@@ -1783,7 +1850,8 @@ class TaskHubGrpcWorker:
 
         Yields:
             Each delay, in seconds, to wait before the next attempt. The caller waits it out,
-            off the thread that made the attempt (``_send_result``).
+            off the thread that made the attempt (``_send_result``), or throws
+            ``_ReportRetryUnavailable`` in when it cannot, which ends the stream at once.
 
         Raises:
             ResultTooLarge: gRPC refused the result for its size.
@@ -1811,7 +1879,10 @@ class TaskHubGrpcWorker:
                 f'Could not deliver {what} (attempt {attempt}), retrying in {delay:.2f}s, '
                 f'{time_left:.1f}s before the work-item stream is reset: {error}'
             )
-            yield delay
+            try:
+                yield delay
+            except _ReportRetryUnavailable:
+                break
             if self._report_left_to_the_sidecar(what, error, teardown_stream):
                 return
             # Gotcha: the wait can overrun its delay, on a busy host or one that slept.
@@ -2315,10 +2386,10 @@ class TaskHubGrpcWorker:
             # Gotcha: an activity can swallow the worker's cancellation, or turn it into another
             # error while it cleans up. Its outcome is then not the activity's: the sidecar
             # runs the activity again and could take this report for that run.
-            if teardown_stream.work_cancelled():
+            if teardown_stream.current_activity_cancelled():
                 self._logger.debug(
                     f"Not reporting activity '{req.name}#{req.taskId}': it was cancelled when "
-                    'its work-item stream closed.'
+                    'its work-item stream closed or the worker stopped.'
                 )
                 return
             loop = asyncio.get_running_loop()

@@ -256,6 +256,23 @@ def test_connect_hello_has_a_deadline() -> None:
     assert stub.hello_waits_for_ready == [True]
 
 
+def test_stop_ends_the_wait_before_a_reconnect(caplog: pytest.LogCaptureFixture) -> None:
+    """The wait after a stream that ended early can last up to 30s."""
+    worker = _worker()
+    stub = _SidecarStub(worker)
+
+    with caplog.at_level(logging.WARNING), _running(worker, stub, reconnect_delay=30):
+        assert _wait_until(lambda: stub.streams_opened == 1)
+        stub.end_stream()
+        assert _wait_until(lambda: 'before reconnecting' in caplog.text)
+        stop_started = time.monotonic()
+    stop_duration = time.monotonic() - stop_started
+
+    assert stop_duration < 2, f'stop() took {stop_duration:.1f}s, waiting out the reconnect wait'
+    assert 'Failed to connect' not in caplog.text, 'the worker connected again after the stop'
+    assert stub.streams_opened == 1
+
+
 def test_stop_does_not_wait_out_the_connect_hello_during_an_outage() -> None:
     """stop() waits for calls in flight, so a Hello held for its whole deadline would hold it."""
     worker = _worker()
@@ -534,13 +551,15 @@ def test_async_activity_that_raises_cancelled_error_itself_is_reported_as_failed
 
 
 @pytest.mark.parametrize('outcome', ['returns', 'raises'])
+@pytest.mark.parametrize('cancelled_as', ['the stream closes', 'the worker stops'])
 def test_async_activity_that_swallows_the_worker_cancellation_is_not_reported(
-    outcome: str,
+    cancelled_as: str, outcome: str
 ) -> None:
     """The sidecar runs it again, and could take this report for that run."""
     worker = _worker()
     started = threading.Event()
     finished = threading.Event()
+    call_held = threading.Event()
 
     async def cleans_up(_ctx: object, _input: object) -> str:
         started.set()
@@ -555,14 +574,32 @@ def test_async_activity_that_swallows_the_worker_cancellation_is_not_reported(
     name = worker.add_activity(cleans_up)
     instance = pb.WorkflowInstance(instanceId='instance')
     activity_request = pb.ActivityRequest(name=name, taskId=1, workflowInstance=instance)
-    stub = _SidecarStub(worker, work_items=[pb.WorkItem(activityRequest=activity_request)])
+    # With a token, as sidecars from 1.19 on send: a report without one of a stream that has
+    # ended is dropped before this guard makes a difference.
+    work_item = pb.WorkItem(activityRequest=activity_request, completionToken='token')
+    stub = _SidecarStub(worker, work_items=[work_item])
 
+    def hold_a_call() -> None:
+        """Holds the channel open, so that stop() still hands out the stub while it drains."""
+        with worker._sidecar_stub():
+            call_held.set()
+            assert finished.wait(5)
+            stub.result_received.wait(0.5)
+
+    holder = threading.Thread(target=hold_a_call)
     with _running(worker, stub):
         assert started.wait(5)
-        stub.end_stream()
-        assert finished.wait(5)
-        assert not stub.result_received.wait(0.5)
+        if cancelled_as == 'the stream closes':
+            stub.end_stream()
+            assert finished.wait(5)
+            assert not stub.result_received.wait(0.5)
+        else:
+            holder.start()
+            assert call_held.wait(5)
+    if holder.is_alive():
+        holder.join(10)
 
+    assert finished.is_set()
     assert stub.results == []
 
 
@@ -665,12 +702,47 @@ def test_result_without_a_token_of_a_stream_that_ended_before_stop_is_not_sent_w
     assert stub.results == []
 
 
-def test_stream_counts_as_ended_once_its_reader_saw_the_end() -> None:
+class _StreamEndedByTheChannelClose(_SidecarStub):
+    """Ends its stream only once stop() closes the channel, as a gRPC stream does, rather than
+    as soon as the worker starts stopping."""
+
+    def _stream(self) -> Iterator[pb.WorkItem]:
+        self.streams_opened += 1
+        work_items, self._work_items = self._work_items, []
+        yield from work_items
+        while self._worker._stub is not None:
+            time.sleep(0.01)
+
+
+def test_result_without_a_token_of_the_stream_stop_ends_is_still_sent() -> None:
+    """stop() leaves the work of the stream it ends alone: its results go out while it drains."""
+    worker = _worker()
+    work = _SlowWork(worker, 'activity', token='')
+    stub = _StreamEndedByTheChannelClose(worker, work_items=[work.work_item])
+
+    with _running(worker, stub):
+        assert work.started.wait(5)
+        # A call in flight holds the channel open, so stop() waits for it before closing.
+        with worker._sidecar_stub():
+            stopper = threading.Thread(target=worker.stop)
+            stopper.start()
+            # The run loop has ended and dropped the stream.
+            assert _wait_until(lambda: worker._response_stream is None)
+            work.release.set()
+            assert stub.result_received.wait(3), 'the result was not sent'
+        stopper.join(10)
+
+    assert len(stub.results) == 1
+
+
+@pytest.mark.parametrize('end', ['ends', 'fails with a gRPC error'])
+def test_stream_counts_as_ended_once_its_reader_saw_the_end(end: str) -> None:
     """The sidecar runs the work of a stream again as soon as the stream ends. Until the run loop
     gets to that end, work it already read must not start, nor a result without a token go out."""
     worker = _worker()
     work = _SlowWork(worker, 'activity', token='')
-    stub = _SidecarStub(worker, work_items=[work.work_item])
+    stream_errors = [_RpcError(grpc.StatusCode.UNAVAILABLE)] if end != 'ends' else []
+    stub = _SidecarStub(worker, work_items=[work.work_item], stream_errors=stream_errors)
     submit_activity_real = worker._async_worker_manager.submit_activity
     ended_at_dispatch: list[bool] = []
 
@@ -769,6 +841,39 @@ def test_workflow_turn_that_outlives_its_stream_leaves_the_next_streams_history_
         assert worker._history_cache.get('instance') is None
 
 
+def test_workflow_turn_that_ends_the_workflow_after_its_stream_leaves_the_next_streams_cache() -> (
+    None
+):
+    """A turn that completes its workflow drops the instance from the cache. Of a stream that
+    has ended, it would drop the history the next stream cached for an instance of that ID."""
+    worker = _worker()
+    started = threading.Event()
+    release = threading.Event()
+
+    def completes(_ctx: Any, _input: object) -> str:
+        started.set()
+        assert release.wait(5)
+        return 'done'
+
+    name = worker.add_orchestrator(completes)
+    started_event = ph.new_execution_started_event(name, 'instance')
+    request = pb.WorkflowRequest(instanceId='instance', newEvents=[started_event])
+    work_item = pb.WorkItem(workflowRequest=request, completionToken='token')
+    stub = _SidecarStub(worker, work_items=[work_item])
+
+    with _running(worker, stub):
+        assert started.wait(5)
+        stub.end_stream()
+        assert _wait_until(lambda: stub.streams_opened == 2)
+        history_next_stream = [ph.new_execution_started_event(name, 'instance')]
+        cache_generation = worker._history_cache.generation()
+        worker._history_cache.put('instance', history_next_stream, cache_generation)
+        release.set()
+        assert stub.result_received.wait(5)
+
+        assert worker._history_cache.get('instance') == history_next_stream
+
+
 def test_report_that_keeps_failing_does_not_hold_a_worker_thread() -> None:
     """Its retries wait off the work pool, so the work queued behind it still starts."""
     concurrency_options = ConcurrencyOptions(maximum_thread_pool_workers=1)
@@ -853,6 +958,7 @@ def test_stop_ends_a_report_retry_that_waits_for_its_delay() -> None:
     assert time.monotonic() - started_at < 2, 'stop() waited for the retry delay'
     assert retried_on == []
     assert stub.CompleteActivityTask.call_count == 1
+    assert worker._report_retries._due == [], 'the retry still waits for its delay'
 
 
 def test_report_retry_is_not_made_on_a_channel_closed_since() -> None:
@@ -927,6 +1033,100 @@ def test_report_retry_scheduler_does_not_lose_a_retry_after_its_pool_shut_down()
     scheduler._stopping = True
 
     scheduler._run_timer(pool)
+
+    assert ran == ['due']
+
+
+@contextmanager
+def _thread_start_fails(name_prefix: str, times: int | None = None) -> Iterator[None]:
+    """Fails the start of threads whose name starts with ``name_prefix``, as at the process's
+    thread limit: every such start, or the first ``times`` of them."""
+    start_original = threading.Thread.start
+    failures_left = [times]
+
+    def start(thread: threading.Thread) -> None:
+        failing = thread.name.startswith(name_prefix) and failures_left[0] != 0
+        if not failing:
+            start_original(thread)
+            return
+        if failures_left[0] is not None:
+            failures_left[0] -= 1
+        raise RuntimeError("can't start new thread")
+
+    with patch.object(threading.Thread, 'start', start):
+        yield
+
+
+def test_stream_reader_that_fails_to_start_on_a_reconnect_does_not_end_the_run_loop() -> None:
+    """The worker reconnects once threads start again, instead of getting no more work."""
+    worker = _worker()
+    stub = _SidecarStub(worker)
+
+    with _running(worker, stub):
+        assert _wait_until(lambda: stub.streams_opened == 1)
+        with _thread_start_fails('StreamReader', times=1):
+            stub.end_stream()
+            assert _wait_until(lambda: stub.streams_opened == 2), 'the worker gets no more work'
+
+    # The stream whose reader did not start was opened, and never read.
+    assert len(stub.streams) == 3
+
+
+def test_report_retry_scheduler_starts_again_after_its_timer_failed_to_start() -> None:
+    scheduler = _ReportRetryScheduler(2, logging.getLogger('test'), lambda: False)
+    ran: list[str] = []
+
+    with _thread_start_fails('DurableTask-ReportRetryTimer'):
+        taken = scheduler.call_later(0.01, lambda: ran.append('not taken'))
+    ran_next = threading.Event()
+    taken_next = scheduler.call_later(0.01, ran_next.set)
+    assert ran_next.wait(5)
+    scheduler.stop()
+
+    assert not taken
+    assert taken_next
+    assert ran == [], 'a retry the scheduler did not take ran later'
+
+
+def test_report_whose_retry_cannot_be_scheduled_ends_its_stream() -> None:
+    """As for a report out of retries, the sidecar runs the work again."""
+    worker, _channel, stub = _worker_with_channel()
+    stream = _CancellableStream(iter([]))
+    worker._response_stream = stream
+    teardown_stream = worker._make_stream_teardown(stream)
+    stub.CompleteActivityTask.side_effect = _RpcError(grpc.StatusCode.UNAVAILABLE)
+
+    with _thread_start_fails('DurableTask-ReportRetryTimer'):
+        worker._deliver_activity_response(
+            pb.ActivityRequest(), pb.ActivityResponse(), 'token', 'instance', teardown_stream
+        )
+    worker.stop()
+
+    assert stream.cancelled.is_set()
+    assert stub.CompleteActivityTask.call_count == 1
+
+
+def test_report_retry_scheduler_runs_a_retry_once_when_its_pool_cannot_start_a_thread() -> None:
+    """The pool keeps the retry in its queue when it fails to start a thread for it."""
+    scheduler = _ReportRetryScheduler(2, logging.getLogger('test'), lambda: False)
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='RetryPool')
+    holding = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        holding.set()
+        release.wait(5)
+
+    pool.submit(hold)
+    assert holding.wait(5)
+    ran: list[str] = []
+    scheduler._due.append((0.0, 0, lambda: ran.append('due')))
+    scheduler._stopping = True
+
+    with _thread_start_fails('RetryPool'):
+        scheduler._run_timer(pool)
+    release.set()
+    pool.shutdown(wait=True)
 
     assert ran == ['due']
 

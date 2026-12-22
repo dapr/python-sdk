@@ -1113,7 +1113,10 @@ def test_reconnect_delay_counts_only_how_long_the_stream_worked_before_the_faili
     assert worker._teardowns_in_a_row == teardowns_expected
 
 
-def test_reconnect_delay_counts_the_stream_until_the_rejected_result_was_first_sent() -> None:
+@pytest.mark.parametrize('kind', ['activity', 'workflow'])
+def test_reconnect_delay_counts_the_stream_until_the_rejected_result_was_first_sent(
+    kind: str,
+) -> None:
     """The failure reported in place of a rejected result starts after the result's own
     retries, so the stream stopped working when the result was first sent."""
     worker, clock, stream = _worker_on_a_clock(teardowns_in_a_row=4)
@@ -1121,9 +1124,7 @@ def test_reconnect_delay_counts_the_stream_until_the_rejected_result_was_first_s
     clock.now = 15.0
     attempts_made = 0
 
-    def complete_activity(
-        _response: pb.ActivityResponse, timeout: float, wait_for_ready: bool
-    ) -> None:
+    def complete(_response: object, timeout: float, wait_for_ready: bool) -> None:
         nonlocal attempts_made
         attempts_made += 1
         if attempts_made == 2:
@@ -1133,16 +1134,25 @@ def test_reconnect_delay_counts_the_stream_until_the_rejected_result_was_first_s
         _timing_out(clock, timeout)
 
     sidecar_stub = MagicMock()
-    sidecar_stub.CompleteActivityTask.side_effect = complete_activity
-    instance = pb.WorkflowInstance(instanceId='instance')
-    activity_request = pb.ActivityRequest(name='run', taskId=1, workflowInstance=instance)
-    result = pb.ActivityResponse(instanceId='instance', taskId=1, completionToken='token')
+    sidecar_stub.CompleteActivityTask.side_effect = complete
+    sidecar_stub.CompleteOrchestratorTask.side_effect = complete
 
-    with patch('dapr.ext.workflow._durabletask.worker.random.uniform', return_value=1.0):
-        report_steps = worker._send_activity_response(
+    def send_result() -> Iterator[float]:
+        if kind == 'workflow':
+            workflow_request = pb.WorkflowRequest(instanceId='instance')
+            turn = pb.WorkflowResponse(instanceId='instance', completionToken='token')
+            return worker._send_orchestrator_response(
+                workflow_request, sidecar_stub, turn, 'token', teardown_stream
+            )
+        instance = pb.WorkflowInstance(instanceId='instance')
+        activity_request = pb.ActivityRequest(name='run', taskId=1, workflowInstance=instance)
+        result = pb.ActivityResponse(instanceId='instance', taskId=1, completionToken='token')
+        return worker._send_activity_response(
             activity_request, sidecar_stub, result, 'token', 'instance', teardown_stream
         )
-        _run_report(report_steps, worker)
+
+    with patch('dapr.ext.workflow._durabletask.worker.random.uniform', return_value=1.0):
+        _run_report(send_result(), worker)
 
     # The failure report ran from 65.5s, past a minute of the stream, until its budget ended.
     assert clock.now == pytest.approx(65.5 + _REPORT_RETRY_BUDGET)

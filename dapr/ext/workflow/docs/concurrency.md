@@ -55,8 +55,10 @@ memory or a thread limit. The retry pool starts its threads only when a report f
 
 A result report that fails is retried for up to a minute (see the workflow
 extension's `AGENTS.md`). Only its first attempt runs on the thread that ran the
-work: the retries wait on the timer thread and run on their own pool, so a report
-that keeps failing never holds a thread of the activity or orchestrator pools.
+work, and with a sidecar that cannot be reached it holds that thread for up to its
+30s deadline. The retries wait on the timer thread and run on their own pool, so a
+report that keeps failing holds a thread of the activity or orchestrator pools for
+that first attempt only, not for the minute of retries.
 
 The activity pool has two uses.
 
