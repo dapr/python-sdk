@@ -75,7 +75,9 @@ class FakeTaskHubGrpcClient:
         self.list_calls = []
         self.rerun_calls = []
 
-    def list_instance_ids(self, *, page_size=None, continuation_token=None):
+    def list_instance_ids(
+        self, *, page_size=None, continuation_token=None, instance_id_prefix=None
+    ):
         self.list_calls.append((page_size, continuation_token))
         return self.pages[len(self.list_calls) - 1]
 
@@ -118,7 +120,9 @@ class FakeTaskHubGrpcClient:
 
 
 class AsyncFakeTaskHubGrpcClient(FakeTaskHubGrpcClient):
-    async def list_instance_ids(self, *, page_size=None, continuation_token=None):
+    async def list_instance_ids(
+        self, *, page_size=None, continuation_token=None, instance_id_prefix=None
+    ):
         return super().list_instance_ids(page_size=page_size, continuation_token=continuation_token)
 
     async def get_instance_history(self, instance_id: str):
@@ -491,6 +495,18 @@ class IterWorkflowInstanceIdsTest(unittest.TestCase):
 
         self.assertEqual([(10, None)], fake.list_calls)
 
+    def test_yields_only_ids_with_the_prefix_when_the_runtime_ignores_it(self):
+        fake = FakeTaskHubGrpcClient()
+        fake.pages = [
+            pb.ListInstanceIDsResponse(instanceIds=['nightly_1', 'other'], continuationToken='p2'),
+            pb.ListInstanceIDsResponse(instanceIds=['nightly-2_1', 'nightly_2']),
+        ]
+        client = new_client(fake)
+
+        instance_ids = list(client.iter_workflow_instance_ids(instance_id_prefix='nightly_'))
+
+        self.assertEqual(['nightly_1', 'nightly_2'], instance_ids)
+
 
 class GetWorkflowHistoryTest(unittest.TestCase):
     def test_converts_every_event(self):
@@ -695,6 +711,20 @@ class AsyncWorkflowManagementTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual('a', await anext(instances))
         self.assertEqual(1, len(fake.list_calls))
+
+    async def test_iter_yields_only_ids_with_the_prefix_when_the_runtime_ignores_it(self):
+        fake = AsyncFakeTaskHubGrpcClient()
+        fake.pages = [pb.ListInstanceIDsResponse(instanceIds=['nightly_1', 'other'])]
+        client = new_async_client(fake)
+
+        instance_ids = [
+            instance_id
+            async for instance_id in client.iter_workflow_instance_ids(
+                instance_id_prefix='nightly_'
+            )
+        ]
+
+        self.assertEqual(['nightly_1'], instance_ids)
 
     async def test_get_history_converts_every_event(self):
         fake = AsyncFakeTaskHubGrpcClient()
