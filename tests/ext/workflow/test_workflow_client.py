@@ -67,6 +67,7 @@ class FakeTaskHubGrpcClient:
         start_at,
         reuse_id_policy: Union[client.WorkflowIdReusePolicy, None] = None,
         app_id=None,
+        priority=None,
     ):
         self.last_scheduled_workflow_name = workflow
         self._record_router(app_id)

@@ -231,27 +231,18 @@ class Priority(_message.Message):
     DESCRIPTOR: _descriptor.Descriptor
 
     PRIORITYLEVEL_FIELD_NUMBER: _builtins.int
-    FAIRNESSWEIGHT_FIELD_NUMBER: _builtins.int
     priorityLevel: Global___PriorityLevel.ValueType
-    fairnessWeight: _builtins.int
-    """fairnessWeight is 1 to 1000."""
     def __init__(
         self,
         *,
         priorityLevel: Global___PriorityLevel.ValueType | None = ...,
-        fairnessWeight: _builtins.int | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_fairnessWeight", b"_fairnessWeight", "_priorityLevel", b"_priorityLevel", "fairnessWeight", b"fairnessWeight", "priorityLevel", b"priorityLevel"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_priorityLevel", b"_priorityLevel", "priorityLevel", b"priorityLevel"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_fairnessWeight", b"_fairnessWeight", "_priorityLevel", b"_priorityLevel", "fairnessWeight", b"fairnessWeight", "priorityLevel", b"priorityLevel"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_priorityLevel", b"_priorityLevel", "priorityLevel", b"priorityLevel"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
-    _WhichOneofReturnType__fairnessWeight: _TypeAlias = _typing.Literal["fairnessWeight"]  # noqa: Y015
-    _WhichOneofArgType__fairnessWeight: _TypeAlias = _typing.Literal["_fairnessWeight", b"_fairnessWeight"]  # noqa: Y015
     _WhichOneofReturnType__priorityLevel: _TypeAlias = _typing.Literal["priorityLevel"]  # noqa: Y015
     _WhichOneofArgType__priorityLevel: _TypeAlias = _typing.Literal["_priorityLevel", b"_priorityLevel"]  # noqa: Y015
-    @_typing.overload
-    def WhichOneof(self, oneof_group: _WhichOneofArgType__fairnessWeight) -> _WhichOneofReturnType__fairnessWeight | None: ...
-    @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__priorityLevel) -> _WhichOneofReturnType__priorityLevel | None: ...
 
 Global___Priority: _TypeAlias = Priority  # noqa: Y015

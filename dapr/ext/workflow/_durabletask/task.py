@@ -20,6 +20,7 @@ from typing import Any, Callable, Generator, Generic, Optional, TypeVar, Union
 
 import dapr.ext.workflow._durabletask.internal.helpers as pbh
 import dapr.ext.workflow._durabletask.internal.protos as pb
+from dapr.ext.workflow.priority import PriorityLevel
 from dapr.ext.workflow.propagation import PropagatedHistory, PropagationScope
 
 T = TypeVar('T')
@@ -126,6 +127,7 @@ class OrchestrationContext(ABC):
         retry_policy: Optional[RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> Task[TOutput]:
         """Schedule an activity for execution.
 
@@ -145,11 +147,19 @@ class OrchestrationContext(ABC):
             workflow's own events; ``LINEAGE`` additionally forwards any history
             this workflow itself received from its parent; ``START_EVENT_ONLY``
             sends only this workflow's ``ExecutionStarted`` event.
+        priority: Optional[PriorityLevel]
+            The priority level of this activity call. ``None`` (default) or
+            ``UNSPECIFIED`` inherits this workflow's level. Retries keep the level.
 
         Returns
         -------
         Task
             A Durable Task that completes when the called activity function completes or fails.
+
+        Raises
+        ------
+        ValueError
+            If ``priority`` is not a ``PriorityLevel``.
         """
         pass
 
@@ -163,6 +173,7 @@ class OrchestrationContext(ABC):
         retry_policy: Optional[RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> Task[TOutput]:
         """Schedule sub-orchestrator function for execution.
 
@@ -186,13 +197,72 @@ class OrchestrationContext(ABC):
             any history this workflow itself received from its parent;
             ``START_EVENT_ONLY`` sends only this workflow's ``ExecutionStarted``
             event.
+        priority: Optional[PriorityLevel]
+            The priority level the sub-orchestration starts with. ``None``
+            (default) or ``UNSPECIFIED`` inherits this orchestration's level.
+            Retries keep the level.
 
         Returns
         -------
         Task
             A Durable Task that completes when the called sub-orchestrator completes or fails.
+
+        Raises
+        ------
+        ValueError
+            If ``priority`` is not a ``PriorityLevel``.
         """
         pass
+
+    def schedule_new_detached_workflow(
+        self,
+        orchestrator: Orchestrator[TInput, TOutput] | str,
+        *,
+        input: TInput | None = None,
+        instance_id: str | None = None,
+        start_at: datetime | None = None,
+        app_id: str | None = None,
+        priority: PriorityLevel | None = None,
+    ) -> str:
+        """Schedule a new workflow instance with no link back to this one.
+
+        Unlike `call_sub_orchestrator`, the new instance has no parent: its result
+        and failures do not flow back, and the instance ID is returned right away
+        instead of a task to yield. The spawn is sent with this turn's other
+        actions, also when the workflow completes or fails in the same turn.
+
+        On replay, the Nth call returns the instance ID that history recorded for
+        the Nth detached spawn, even when `instance_id` is given. A rerun of this
+        orchestration (which runs under a new instance ID) therefore points at the
+        instance that was already spawned instead of spawning a second one.
+
+        Args:
+            orchestrator: The orchestrator function to start, or its name.
+            input: The optional JSON-serializable input for the new instance.
+            instance_id: The ID of the new instance. Defaults to
+                `<this instance ID>-<n>`, where n counts the default-ID calls made
+                so far in this execution. The count restarts after
+                `continue_as_new`, so default IDs repeat in the new generation: if
+                an instance with that ID is still running, the new one is not
+                started (the runtime logs a warning and this workflow is not
+                told), and a completed one is replaced. Pass an `instance_id` that
+                is unique per execution when spawning across `continue_as_new`.
+                An empty string is rejected.
+            start_at: The optional time at which the new instance should start.
+            app_id: The app ID that will run the new instance. Defaults to the
+                app running this orchestration.
+            priority: The priority level the new instance starts with. ``None``
+                (default) or ``UNSPECIFIED`` sets none: having no parent, the
+                new instance does not inherit this orchestration's level.
+
+        Returns:
+            The instance ID of the new workflow.
+
+        Raises:
+            ValueError: If ``instance_id`` is empty or ``priority`` is not a
+                ``PriorityLevel``.
+        """
+        raise NotImplementedError('schedule_new_detached_workflow is not supported')
 
     @abstractmethod
     def wait_for_external_event(
@@ -519,6 +589,7 @@ class RetryableTask(CompletableTask[T]):
         instance_id: Optional[str] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[pb.Priority] = None,
     ) -> None:
         super().__init__()
         self._retry_policy = retry_policy
@@ -531,6 +602,7 @@ class RetryableTask(CompletableTask[T]):
         self._instance_id = instance_id
         self._app_id = app_id
         self._propagation = propagation
+        self._priority = priority
 
     def increment_attempt_count(self) -> None:
         self._attempt_count += 1
