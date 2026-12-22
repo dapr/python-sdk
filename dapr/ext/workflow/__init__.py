@@ -18,6 +18,7 @@ from dapr.ext.workflow._durabletask.task import FailureDetails, TaskFailedError
 from dapr.ext.workflow.dapr_workflow_client import DaprWorkflowClient
 from dapr.ext.workflow.dapr_workflow_context import DaprWorkflowContext, when_all, when_any
 from dapr.ext.workflow.mcp import DaprMCPClient, MCPToolDef
+from dapr.ext.workflow.priority import PriorityLevel
 from dapr.ext.workflow.propagation import (
     ActivityResult,
     ChildWorkflowResult,
@@ -62,6 +63,7 @@ __all__ = [
     'RetryPolicy',
     'TaskFailedError',
     'FailureDetails',
+    'PriorityLevel',
     'PropagationScope',
     'PropagatedHistory',
     'PropagationNotFoundError',

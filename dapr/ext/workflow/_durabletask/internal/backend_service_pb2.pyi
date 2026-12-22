@@ -11,6 +11,7 @@ from google.protobuf import message as _message
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf import wrappers_pb2 as _wrappers_pb2
 from google.protobuf.internal import containers as _containers
+from dapr.ext.workflow._durabletask.internal import attestation_pb2 as _attestation_pb2
 import builtins as _builtins
 from dapr.ext.workflow._durabletask.internal import history_events_pb2 as _history_events_pb2
 from dapr.ext.workflow._durabletask.internal import orchestration_pb2 as _orchestration_pb2
@@ -540,6 +541,7 @@ class HistorySignature(_message.Message):
     EVENTSDIGEST_FIELD_NUMBER: _builtins.int
     CERTIFICATEINDEX_FIELD_NUMBER: _builtins.int
     SIGNATURE_FIELD_NUMBER: _builtins.int
+    ALGORITHM_FIELD_NUMBER: _builtins.int
     startEventIndex: _builtins.int
     """Index of the first event covered by this signature (inclusive)."""
     eventCount: _builtins.int
@@ -561,14 +563,33 @@ class HistorySignature(_message.Message):
     A new entry is appended only when the certificate rotates.
     """
     signature: _builtins.bytes
-    """Cryptographic signature over
-    SHA-256(previousSignatureDigest || eventsDigest)
-    using the private key corresponding to the referenced certificate.
-    The algorithm is determined by the certificate's key type:
-      Ed25519: raw Ed25519 signature over the input bytes
-      ECDSA:   fixed-size r||s over SHA-256(input), each component
-               zero-padded to the curve byte length
-      RSA:     PKCS#1 v1.5 with SHA-256
+    """Cryptographic signature, made with the private key corresponding to the
+    leaf of the referenced certificate, over the 32-byte value
+      input = SHA-256(previousSignatureDigest || eventsDigest || context)
+    where context is empty for a workflow's own history. For a propagated
+    history chunk it is the chunk's instance ID followed by its workflow
+    name, each prefixed with its byte length as a big-endian uint64.
+    The input is not hashed a second time by the signer. The algorithm is
+    determined by the certificate's key type:
+      Ed25519: pure Ed25519 (RFC 8032) with input as the message; 64 bytes
+      ECDSA:   input used directly as the message hash; the signature is
+               the ASN.1 DER encoding of SEQUENCE { r INTEGER, s INTEGER }
+               (variable length, not fixed-size r||s)
+      RSA:     RSASSA-PKCS1-v1_5 with input used directly as the SHA-256
+               digest in the DigestInfo
+      ML-DSA:  pure ML-DSA-65 or ML-DSA-87 (FIPS 204) with input as the
+               message and an empty context string; 3309 or 4627 bytes.
+               ML-DSA-44 keys are not supported.
+    """
+    algorithm: _attestation_pb2.SignatureAlgorithm.ValueType
+    """Algorithm that produced `signature`. Writers set it from the key type of
+    the referenced certificate. Verifiers reject a signature whose value is
+    set and differs from the algorithm implied by that key type. Unset
+    (SIGNATURE_ALGORITHM_UNSPECIFIED) on signatures written before this field
+    existed; verifiers then use the certificate's key type alone.
+    This field is not part of the signature input. It is covered by the next
+    signature's previousSignatureDigest, but on the newest signature nothing
+    covers it, which is why it must be checked against the certificate.
     """
     def __init__(
         self,
@@ -579,10 +600,11 @@ class HistorySignature(_message.Message):
         eventsDigest: _builtins.bytes = ...,
         certificateIndex: _builtins.int = ...,
         signature: _builtins.bytes = ...,
+        algorithm: _attestation_pb2.SignatureAlgorithm.ValueType = ...,
     ) -> None: ...
     _HasFieldArgType: _TypeAlias = _typing.Literal["_previousSignatureDigest", b"_previousSignatureDigest", "previousSignatureDigest", b"previousSignatureDigest"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_previousSignatureDigest", b"_previousSignatureDigest", "certificateIndex", b"certificateIndex", "eventCount", b"eventCount", "eventsDigest", b"eventsDigest", "previousSignatureDigest", b"previousSignatureDigest", "signature", b"signature", "startEventIndex", b"startEventIndex"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_previousSignatureDigest", b"_previousSignatureDigest", "algorithm", b"algorithm", "certificateIndex", b"certificateIndex", "eventCount", b"eventCount", "eventsDigest", b"eventsDigest", "previousSignatureDigest", b"previousSignatureDigest", "signature", b"signature", "startEventIndex", b"startEventIndex"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__previousSignatureDigest: _TypeAlias = _typing.Literal["previousSignatureDigest"]  # noqa: Y015
     _WhichOneofArgType__previousSignatureDigest: _TypeAlias = _typing.Literal["_previousSignatureDigest", b"_previousSignatureDigest"]  # noqa: Y015

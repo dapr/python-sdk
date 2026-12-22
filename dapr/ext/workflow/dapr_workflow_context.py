@@ -19,6 +19,7 @@ from uuid import UUID
 
 from dapr.ext.workflow._durabletask import task
 from dapr.ext.workflow.logger import Logger, LoggerOptions
+from dapr.ext.workflow.priority import PriorityLevel
 from dapr.ext.workflow.propagation import PropagatedHistory, PropagationScope
 from dapr.ext.workflow.retry_policy import RetryPolicy
 from dapr.ext.workflow.workflow_activity_context import WorkflowActivityContext
@@ -74,6 +75,7 @@ class DaprWorkflowContext(WorkflowContext):
         retry_policy: Optional[RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> task.Task[TOutput]:
         retry_obj = retry_policy.obj if retry_policy is not None else None
         # Handle string activity names for multi-app workflow scenarios
@@ -91,6 +93,7 @@ class DaprWorkflowContext(WorkflowContext):
                 retry_policy=retry_obj,
                 app_id=app_id,
                 propagation=propagation,
+                priority=priority,
             )
 
         # Handle function activity objects (original behavior)
@@ -106,6 +109,7 @@ class DaprWorkflowContext(WorkflowContext):
             retry_policy=retry_obj,
             app_id=app_id,
             propagation=propagation,
+            priority=priority,
         )
 
     def call_child_workflow(
@@ -117,6 +121,7 @@ class DaprWorkflowContext(WorkflowContext):
         retry_policy: Optional[RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> task.Task[TOutput]:
         retry_obj = retry_policy.obj if retry_policy is not None else None
         # Handle string workflow names for multi-app workflow scenarios
@@ -130,6 +135,7 @@ class DaprWorkflowContext(WorkflowContext):
                 retry_policy=retry_obj,
                 app_id=app_id,
                 propagation=propagation,
+                priority=priority,
             )
 
         # Handle function workflow objects (original behavior)
@@ -153,6 +159,7 @@ class DaprWorkflowContext(WorkflowContext):
             retry_policy=retry_obj,
             app_id=app_id,
             propagation=propagation,
+            priority=priority,
         )
 
     def schedule_new_detached_workflow(
@@ -163,6 +170,7 @@ class DaprWorkflowContext(WorkflowContext):
         instance_id: str | None = None,
         start_at: datetime | None = None,
         app_id: str | None = None,
+        priority: PriorityLevel | None = None,
     ) -> str:
         if isinstance(workflow, str):
             workflow_name = workflow
@@ -175,6 +183,7 @@ class DaprWorkflowContext(WorkflowContext):
             instance_id=instance_id,
             start_at=start_at,
             app_id=app_id,
+            priority=priority,
         )
 
     def get_propagated_history(self) -> Optional[PropagatedHistory]:

@@ -28,17 +28,34 @@ else:
 
 DESCRIPTOR: _descriptor.FileDescriptor
 
-class _TerminalStatus:
+class _SignatureAlgorithm:
     ValueType = _typing.NewType("ValueType", _builtins.int)
     V: _TypeAlias = ValueType  # noqa: Y015
 
-class _TerminalStatusEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_TerminalStatus.ValueType], _builtins.type):
+class _SignatureAlgorithmEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_SignatureAlgorithm.ValueType], _builtins.type):
     DESCRIPTOR: _descriptor.EnumDescriptor
-    TERMINAL_STATUS_UNSPECIFIED: _TerminalStatus.ValueType  # 0
-    TERMINAL_STATUS_COMPLETED: _TerminalStatus.ValueType  # 1
-    TERMINAL_STATUS_FAILED: _TerminalStatus.ValueType  # 2
+    SIGNATURE_ALGORITHM_UNSPECIFIED: _SignatureAlgorithm.ValueType  # 0
+    """Not recorded (signatures written before this field existed). The
+    algorithm is the one implied by the certificate's key type.
+    """
+    SIGNATURE_ALGORITHM_ED25519: _SignatureAlgorithm.ValueType  # 1
+    """Pure Ed25519 (RFC 8032) over the input."""
+    SIGNATURE_ALGORITHM_ECDSA_SHA256_ASN1: _SignatureAlgorithm.ValueType  # 2
+    """ECDSA with the input used directly as the message hash; signature is
+    ASN.1 DER SEQUENCE { r INTEGER, s INTEGER }.
+    """
+    SIGNATURE_ALGORITHM_RSA_PKCS1V15_SHA256: _SignatureAlgorithm.ValueType  # 3
+    """RSASSA-PKCS1-v1_5 with the input used directly as the SHA-256 digest."""
+    SIGNATURE_ALGORITHM_MLDSA65: _SignatureAlgorithm.ValueType  # 4
+    """Pure ML-DSA-65 (FIPS 204, not HashML-DSA) with the input as the
+    message and an empty context string; 3309 bytes.
+    """
+    SIGNATURE_ALGORITHM_MLDSA87: _SignatureAlgorithm.ValueType  # 5
+    """Pure ML-DSA-87 (FIPS 204, not HashML-DSA) with the input as the
+    message and an empty context string; 4627 bytes.
+    """
 
-class TerminalStatus(_TerminalStatus, metaclass=_TerminalStatusEnumTypeWrapper):
+class SignatureAlgorithm(_SignatureAlgorithm, metaclass=_SignatureAlgorithmEnumTypeWrapper):
     """============================================================================
     Canonical byte serialization for ioDigest
     ============================================================================
@@ -130,8 +147,46 @@ class TerminalStatus(_TerminalStatus, metaclass=_TerminalStatusEnumTypeWrapper):
         since expired. This mirrors how HistorySignature itself is checked
         against the last event in its signed range.
 
-    Terminal state of a child workflow at the moment of attestation.
+    Algorithm that produced a signature in HistorySignature (see
+    backend_service.proto) or in an attestation wrapper. The value must agree
+    with the key type of the signer's leaf certificate. In every case the
+    message handed to the algorithm is the 32-byte SHA-256 signature input.
     """
+
+SIGNATURE_ALGORITHM_UNSPECIFIED: SignatureAlgorithm.ValueType  # 0
+"""Not recorded (signatures written before this field existed). The
+algorithm is the one implied by the certificate's key type.
+"""
+SIGNATURE_ALGORITHM_ED25519: SignatureAlgorithm.ValueType  # 1
+"""Pure Ed25519 (RFC 8032) over the input."""
+SIGNATURE_ALGORITHM_ECDSA_SHA256_ASN1: SignatureAlgorithm.ValueType  # 2
+"""ECDSA with the input used directly as the message hash; signature is
+ASN.1 DER SEQUENCE { r INTEGER, s INTEGER }.
+"""
+SIGNATURE_ALGORITHM_RSA_PKCS1V15_SHA256: SignatureAlgorithm.ValueType  # 3
+"""RSASSA-PKCS1-v1_5 with the input used directly as the SHA-256 digest."""
+SIGNATURE_ALGORITHM_MLDSA65: SignatureAlgorithm.ValueType  # 4
+"""Pure ML-DSA-65 (FIPS 204, not HashML-DSA) with the input as the
+message and an empty context string; 3309 bytes.
+"""
+SIGNATURE_ALGORITHM_MLDSA87: SignatureAlgorithm.ValueType  # 5
+"""Pure ML-DSA-87 (FIPS 204, not HashML-DSA) with the input as the
+message and an empty context string; 4627 bytes.
+"""
+Global___SignatureAlgorithm: _TypeAlias = SignatureAlgorithm  # noqa: Y015
+
+class _TerminalStatus:
+    ValueType = _typing.NewType("ValueType", _builtins.int)
+    V: _TypeAlias = ValueType  # noqa: Y015
+
+class _TerminalStatusEnumTypeWrapper(_enum_type_wrapper._EnumTypeWrapper[_TerminalStatus.ValueType], _builtins.type):
+    DESCRIPTOR: _descriptor.EnumDescriptor
+    TERMINAL_STATUS_UNSPECIFIED: _TerminalStatus.ValueType  # 0
+    TERMINAL_STATUS_COMPLETED: _TerminalStatus.ValueType  # 1
+    TERMINAL_STATUS_FAILED: _TerminalStatus.ValueType  # 2
+
+class TerminalStatus(_TerminalStatus, metaclass=_TerminalStatusEnumTypeWrapper):
+    """Terminal state of a child workflow at the moment of attestation."""
 
 TERMINAL_STATUS_UNSPECIFIED: TerminalStatus.ValueType  # 0
 TERMINAL_STATUS_COMPLETED: TerminalStatus.ValueType  # 1
@@ -241,6 +296,7 @@ class ChildCompletionAttestation(_message.Message):
 
     PAYLOAD_FIELD_NUMBER: _builtins.int
     SIGNATURE_FIELD_NUMBER: _builtins.int
+    ALGORITHM_FIELD_NUMBER: _builtins.int
     payload: _builtins.bytes
     """Deterministically serialized form of ChildCompletionAttestationPayload
     produced once by the signer. Opaque bytes thereafter; receivers,
@@ -252,13 +308,21 @@ class ChildCompletionAttestation(_message.Message):
     signerCertDigest field. Signature format follows the same rules as
     HistorySignature.signature.
     """
+    algorithm: Global___SignatureAlgorithm.ValueType
+    """Algorithm that produced `signature`. Same rules as
+    HistorySignature.algorithm: set by the signer from its certificate's
+    key type, rejected by verifiers when set and different from that key
+    type, unset on attestations written before this field existed. Not
+    covered by the signature.
+    """
     def __init__(
         self,
         *,
         payload: _builtins.bytes = ...,
         signature: _builtins.bytes = ...,
+        algorithm: Global___SignatureAlgorithm.ValueType = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["payload", b"payload", "signature", b"signature"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["algorithm", b"algorithm", "payload", b"payload", "signature", b"signature"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___ChildCompletionAttestation: _TypeAlias = ChildCompletionAttestation  # noqa: Y015
@@ -336,6 +400,7 @@ class ActivityCompletionAttestation(_message.Message):
 
     PAYLOAD_FIELD_NUMBER: _builtins.int
     SIGNATURE_FIELD_NUMBER: _builtins.int
+    ALGORITHM_FIELD_NUMBER: _builtins.int
     payload: _builtins.bytes
     """Deterministically serialized form of
     ActivityCompletionAttestationPayload produced once by the signer.
@@ -344,13 +409,18 @@ class ActivityCompletionAttestation(_message.Message):
     """
     signature: _builtins.bytes
     """Cryptographic signature over sha256(payload)."""
+    algorithm: Global___SignatureAlgorithm.ValueType
+    """Algorithm that produced `signature`. See
+    ChildCompletionAttestation.algorithm.
+    """
     def __init__(
         self,
         *,
         payload: _builtins.bytes = ...,
         signature: _builtins.bytes = ...,
+        algorithm: Global___SignatureAlgorithm.ValueType = ...,
     ) -> None: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["payload", b"payload", "signature", b"signature"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["algorithm", b"algorithm", "payload", b"payload", "signature", b"signature"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
 
 Global___ActivityCompletionAttestation: _TypeAlias = ActivityCompletionAttestation  # noqa: Y015

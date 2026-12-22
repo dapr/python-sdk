@@ -19,7 +19,7 @@ from datetime import datetime
 from unittest import mock
 
 import dapr.ext.workflow._durabletask.internal.protos as pb
-from dapr.ext.workflow import PropagatedHistory
+from dapr.ext.workflow import PriorityLevel, PropagatedHistory
 from dapr.ext.workflow._durabletask import worker
 from dapr.ext.workflow.dapr_workflow_context import DaprWorkflowContext
 from dapr.ext.workflow.workflow_activity_context import WorkflowActivityContext
@@ -38,20 +38,35 @@ class FakeOrchestrationContext:
         self.instance_id = mock_instance_id
         self.custom_status = None
         self._propagated_history = None
+        self.last_priority = None
 
     def create_timer(self, fire_at):
         return mock_create_timer
 
-    def call_activity(self, activity, input, app_id, retry_policy=None, propagation=None):
+    def call_activity(
+        self, activity, input, app_id, retry_policy=None, propagation=None, priority=None
+    ):
+        self.last_priority = priority
         return mock_call_activity
 
     def call_sub_orchestrator(
-        self, orchestrator, input, instance_id, app_id, retry_policy=None, propagation=None
+        self,
+        orchestrator,
+        input,
+        instance_id,
+        app_id,
+        retry_policy=None,
+        propagation=None,
+        priority=None,
     ):
+        self.last_priority = priority
         return mock_call_sub_orchestrator
 
-    def schedule_new_detached_workflow(self, orchestrator, input, instance_id, start_at, app_id):
+    def schedule_new_detached_workflow(
+        self, orchestrator, input, instance_id, start_at, app_id, priority=None
+    ):
         self.detached_call = (orchestrator, input, instance_id, start_at, app_id)
+        self.last_priority = priority
         return mock_detached_instance_id
 
     def set_custom_status(self, custom_status):
@@ -109,6 +124,26 @@ class DaprWorkflowContextTest(unittest.TestCase):
         finally:
             del self.mock_client_child_wf.__func__._dapr_alternate_name
         assert fake_context.detached_call[0] == 'registered_name'
+
+    def test_priority_is_forwarded_to_inner_context(self):
+        fake_context = FakeOrchestrationContext()
+        dapr_wf_ctx = DaprWorkflowContext(fake_context)
+
+        dapr_wf_ctx.call_activity(self.mock_client_activity, priority=PriorityLevel.HIGH)
+        assert fake_context.last_priority is PriorityLevel.HIGH
+        dapr_wf_ctx.call_activity('remote_activity', app_id='app', priority=PriorityLevel.LOW)
+        assert fake_context.last_priority is PriorityLevel.LOW
+
+        dapr_wf_ctx.call_child_workflow(self.mock_client_child_wf, priority=PriorityLevel.NORMAL)
+        assert fake_context.last_priority is PriorityLevel.NORMAL
+        dapr_wf_ctx.call_child_workflow('remote_wf', priority=PriorityLevel.BACKGROUND)
+        assert fake_context.last_priority is PriorityLevel.BACKGROUND
+
+        dapr_wf_ctx.schedule_new_detached_workflow('other_wf', priority=PriorityLevel.CRITICAL)
+        assert fake_context.last_priority is PriorityLevel.CRITICAL
+
+        dapr_wf_ctx.call_activity(self.mock_client_activity)
+        assert fake_context.last_priority is None
 
     def test_get_propagated_history_proxies_inner_context(self):
         with mock.patch(

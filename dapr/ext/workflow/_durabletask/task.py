@@ -20,6 +20,7 @@ from typing import Any, Callable, Generator, Generic, Optional, TypeVar, Union
 
 import dapr.ext.workflow._durabletask.internal.helpers as pbh
 import dapr.ext.workflow._durabletask.internal.protos as pb
+from dapr.ext.workflow.priority import PriorityLevel
 from dapr.ext.workflow.propagation import PropagatedHistory, PropagationScope
 
 T = TypeVar('T')
@@ -126,6 +127,7 @@ class OrchestrationContext(ABC):
         retry_policy: Optional[RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> Task[TOutput]:
         """Schedule an activity for execution.
 
@@ -145,11 +147,19 @@ class OrchestrationContext(ABC):
             workflow's own events; ``LINEAGE`` additionally forwards any history
             this workflow itself received from its parent; ``START_EVENT_ONLY``
             sends only this workflow's ``ExecutionStarted`` event.
+        priority: Optional[PriorityLevel]
+            The priority level of this activity call. ``None`` (default) or
+            ``UNSPECIFIED`` inherits this workflow's level. Retries keep the level.
 
         Returns
         -------
         Task
             A Durable Task that completes when the called activity function completes or fails.
+
+        Raises
+        ------
+        ValueError
+            If ``priority`` is not a ``PriorityLevel``.
         """
         pass
 
@@ -163,6 +173,7 @@ class OrchestrationContext(ABC):
         retry_policy: Optional[RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> Task[TOutput]:
         """Schedule sub-orchestrator function for execution.
 
@@ -186,11 +197,20 @@ class OrchestrationContext(ABC):
             any history this workflow itself received from its parent;
             ``START_EVENT_ONLY`` sends only this workflow's ``ExecutionStarted``
             event.
+        priority: Optional[PriorityLevel]
+            The priority level the sub-orchestration starts with. ``None``
+            (default) or ``UNSPECIFIED`` inherits this orchestration's level.
+            Retries keep the level.
 
         Returns
         -------
         Task
             A Durable Task that completes when the called sub-orchestrator completes or fails.
+
+        Raises
+        ------
+        ValueError
+            If ``priority`` is not a ``PriorityLevel``.
         """
         pass
 
@@ -202,6 +222,7 @@ class OrchestrationContext(ABC):
         instance_id: str | None = None,
         start_at: datetime | None = None,
         app_id: str | None = None,
+        priority: PriorityLevel | None = None,
     ) -> str:
         """Schedule a new workflow instance with no link back to this one.
 
@@ -230,9 +251,16 @@ class OrchestrationContext(ABC):
             start_at: The optional time at which the new instance should start.
             app_id: The app ID that will run the new instance. Defaults to the
                 app running this orchestration.
+            priority: The priority level the new instance starts with. ``None``
+                (default) or ``UNSPECIFIED`` sets none: having no parent, the
+                new instance does not inherit this orchestration's level.
 
         Returns:
             The instance ID of the new workflow.
+
+        Raises:
+            ValueError: If ``instance_id`` is empty or ``priority`` is not a
+                ``PriorityLevel``.
         """
         raise NotImplementedError('schedule_new_detached_workflow is not supported')
 
@@ -561,6 +589,7 @@ class RetryableTask(CompletableTask[T]):
         instance_id: Optional[str] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[pb.Priority] = None,
     ) -> None:
         super().__init__()
         self._retry_policy = retry_policy
@@ -573,6 +602,7 @@ class RetryableTask(CompletableTask[T]):
         self._instance_id = instance_id
         self._app_id = app_id
         self._propagation = propagation
+        self._priority = priority
 
     def increment_attempt_count(self) -> None:
         self._attempt_count += 1

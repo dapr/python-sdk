@@ -33,6 +33,7 @@ class ScheduleTaskAction(_message.Message):
     INPUT_FIELD_NUMBER: _builtins.int
     TASKEXECUTIONID_FIELD_NUMBER: _builtins.int
     HISTORYPROPAGATIONSCOPE_FIELD_NUMBER: _builtins.int
+    PRIORITY_FIELD_NUMBER: _builtins.int
     name: _builtins.str
     taskExecutionId: _builtins.str
     historyPropagationScope: _orchestration_pb2.HistoryPropagationScope.ValueType
@@ -41,6 +42,10 @@ class ScheduleTaskAction(_message.Message):
     def version(self) -> _wrappers_pb2.StringValue: ...
     @_builtins.property
     def input(self) -> _wrappers_pb2.StringValue: ...
+    @_builtins.property
+    def priority(self) -> _orchestration_pb2.Priority:
+        """The caller's priority for this activity. Unset inherits the workflow's."""
+
     def __init__(
         self,
         *,
@@ -49,14 +54,20 @@ class ScheduleTaskAction(_message.Message):
         input: _wrappers_pb2.StringValue | None = ...,
         taskExecutionId: _builtins.str = ...,
         historyPropagationScope: _orchestration_pb2.HistoryPropagationScope.ValueType | None = ...,
+        priority: _orchestration_pb2.Priority | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "version", b"version"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "_priority", b"_priority", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "priority", b"priority", "version", b"version"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "name", b"name", "taskExecutionId", b"taskExecutionId", "version", b"version"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "_priority", b"_priority", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "name", b"name", "priority", b"priority", "taskExecutionId", b"taskExecutionId", "version", b"version"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__historyPropagationScope: _TypeAlias = _typing.Literal["historyPropagationScope"]  # noqa: Y015
     _WhichOneofArgType__historyPropagationScope: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope"]  # noqa: Y015
+    _WhichOneofReturnType__priority: _TypeAlias = _typing.Literal["priority"]  # noqa: Y015
+    _WhichOneofArgType__priority: _TypeAlias = _typing.Literal["_priority", b"_priority"]  # noqa: Y015
+    @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__historyPropagationScope) -> _WhichOneofReturnType__historyPropagationScope | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__priority) -> _WhichOneofReturnType__priority | None: ...
 
 Global___ScheduleTaskAction: _TypeAlias = ScheduleTaskAction  # noqa: Y015
 
@@ -70,6 +81,8 @@ class CreateChildWorkflowAction(_message.Message):
     INPUT_FIELD_NUMBER: _builtins.int
     HISTORYPROPAGATIONSCOPE_FIELD_NUMBER: _builtins.int
     RETRYPARENTINSTANCEINFO_FIELD_NUMBER: _builtins.int
+    INHERITEDTAGS_FIELD_NUMBER: _builtins.int
+    PRIORITY_FIELD_NUMBER: _builtins.int
     instanceId: _builtins.str
     name: _builtins.str
     historyPropagationScope: _orchestration_pb2.HistoryPropagationScope.ValueType
@@ -88,6 +101,19 @@ class CreateChildWorkflowAction(_message.Message):
         otherwise on the created instance's own instanceId.
         """
 
+    @_builtins.property
+    def inheritedTags(self) -> _containers.RepeatedScalarFieldContainer[_builtins.str]:
+        """Names tags of the calling workflow's ExecutionStartedEvent that the
+        child's ExecutionStartedEvent carries too, with the caller's values. A
+        name the caller has no tag for is skipped. Without it the child starts
+        with no tags. The runtime records the tags it copied on the resulting
+        ChildWorkflowInstanceCreatedEvent.
+        """
+
+    @_builtins.property
+    def priority(self) -> _orchestration_pb2.Priority:
+        """The caller's priority for the child. Unset inherits the parent's."""
+
     def __init__(
         self,
         *,
@@ -97,17 +123,23 @@ class CreateChildWorkflowAction(_message.Message):
         input: _wrappers_pb2.StringValue | None = ...,
         historyPropagationScope: _orchestration_pb2.HistoryPropagationScope.ValueType | None = ...,
         retryParentInstanceInfo: _orchestration_pb2.RetryParentInstanceInfo | None = ...,
+        inheritedTags: _abc.Iterable[_builtins.str] | None = ...,
+        priority: _orchestration_pb2.Priority | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "_retryParentInstanceInfo", b"_retryParentInstanceInfo", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "retryParentInstanceInfo", b"retryParentInstanceInfo", "version", b"version"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "_priority", b"_priority", "_retryParentInstanceInfo", b"_retryParentInstanceInfo", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "priority", b"priority", "retryParentInstanceInfo", b"retryParentInstanceInfo", "version", b"version"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "_retryParentInstanceInfo", b"_retryParentInstanceInfo", "historyPropagationScope", b"historyPropagationScope", "input", b"input", "instanceId", b"instanceId", "name", b"name", "retryParentInstanceInfo", b"retryParentInstanceInfo", "version", b"version"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope", "_priority", b"_priority", "_retryParentInstanceInfo", b"_retryParentInstanceInfo", "historyPropagationScope", b"historyPropagationScope", "inheritedTags", b"inheritedTags", "input", b"input", "instanceId", b"instanceId", "name", b"name", "priority", b"priority", "retryParentInstanceInfo", b"retryParentInstanceInfo", "version", b"version"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__historyPropagationScope: _TypeAlias = _typing.Literal["historyPropagationScope"]  # noqa: Y015
     _WhichOneofArgType__historyPropagationScope: _TypeAlias = _typing.Literal["_historyPropagationScope", b"_historyPropagationScope"]  # noqa: Y015
+    _WhichOneofReturnType__priority: _TypeAlias = _typing.Literal["priority"]  # noqa: Y015
+    _WhichOneofArgType__priority: _TypeAlias = _typing.Literal["_priority", b"_priority"]  # noqa: Y015
     _WhichOneofReturnType__retryParentInstanceInfo: _TypeAlias = _typing.Literal["retryParentInstanceInfo"]  # noqa: Y015
     _WhichOneofArgType__retryParentInstanceInfo: _TypeAlias = _typing.Literal["_retryParentInstanceInfo", b"_retryParentInstanceInfo"]  # noqa: Y015
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__historyPropagationScope) -> _WhichOneofReturnType__historyPropagationScope | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__priority) -> _WhichOneofReturnType__priority | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__retryParentInstanceInfo) -> _WhichOneofReturnType__retryParentInstanceInfo | None: ...
 
@@ -152,6 +184,7 @@ class CreateDetachedWorkflowAction(_message.Message):
     EXECUTIONID_FIELD_NUMBER: _builtins.int
     TAGS_FIELD_NUMBER: _builtins.int
     PARENTTRACECONTEXT_FIELD_NUMBER: _builtins.int
+    PRIORITY_FIELD_NUMBER: _builtins.int
     instanceId: _builtins.str
     """instanceId is the ID assigned to the new workflow. It is mandatory:
     implementors must set a stable, deterministic ID so that on replay the
@@ -177,6 +210,10 @@ class CreateDetachedWorkflowAction(_message.Message):
     def tags(self) -> _containers.ScalarMap[_builtins.str, _builtins.str]: ...
     @_builtins.property
     def parentTraceContext(self) -> _orchestration_pb2.TraceContext: ...
+    @_builtins.property
+    def priority(self) -> _orchestration_pb2.Priority:
+        """The caller's priority for the detached workflow. Unset inherits nothing."""
+
     def __init__(
         self,
         *,
@@ -188,17 +225,22 @@ class CreateDetachedWorkflowAction(_message.Message):
         executionId: _wrappers_pb2.StringValue | None = ...,
         tags: _abc.Mapping[_builtins.str, _builtins.str] | None = ...,
         parentTraceContext: _orchestration_pb2.TraceContext | None = ...,
+        priority: _orchestration_pb2.Priority | None = ...,
     ) -> None: ...
-    _HasFieldArgType: _TypeAlias = _typing.Literal["_parentTraceContext", b"_parentTraceContext", "_scheduledStartTimestamp", b"_scheduledStartTimestamp", "executionId", b"executionId", "input", b"input", "parentTraceContext", b"parentTraceContext", "scheduledStartTimestamp", b"scheduledStartTimestamp", "version", b"version"]  # noqa: Y015
+    _HasFieldArgType: _TypeAlias = _typing.Literal["_parentTraceContext", b"_parentTraceContext", "_priority", b"_priority", "_scheduledStartTimestamp", b"_scheduledStartTimestamp", "executionId", b"executionId", "input", b"input", "parentTraceContext", b"parentTraceContext", "priority", b"priority", "scheduledStartTimestamp", b"scheduledStartTimestamp", "version", b"version"]  # noqa: Y015
     def HasField(self, field_name: _HasFieldArgType) -> _builtins.bool: ...
-    _ClearFieldArgType: _TypeAlias = _typing.Literal["_parentTraceContext", b"_parentTraceContext", "_scheduledStartTimestamp", b"_scheduledStartTimestamp", "executionId", b"executionId", "input", b"input", "instanceId", b"instanceId", "name", b"name", "parentTraceContext", b"parentTraceContext", "scheduledStartTimestamp", b"scheduledStartTimestamp", "tags", b"tags", "version", b"version"]  # noqa: Y015
+    _ClearFieldArgType: _TypeAlias = _typing.Literal["_parentTraceContext", b"_parentTraceContext", "_priority", b"_priority", "_scheduledStartTimestamp", b"_scheduledStartTimestamp", "executionId", b"executionId", "input", b"input", "instanceId", b"instanceId", "name", b"name", "parentTraceContext", b"parentTraceContext", "priority", b"priority", "scheduledStartTimestamp", b"scheduledStartTimestamp", "tags", b"tags", "version", b"version"]  # noqa: Y015
     def ClearField(self, field_name: _ClearFieldArgType) -> None: ...
     _WhichOneofReturnType__parentTraceContext: _TypeAlias = _typing.Literal["parentTraceContext"]  # noqa: Y015
     _WhichOneofArgType__parentTraceContext: _TypeAlias = _typing.Literal["_parentTraceContext", b"_parentTraceContext"]  # noqa: Y015
+    _WhichOneofReturnType__priority: _TypeAlias = _typing.Literal["priority"]  # noqa: Y015
+    _WhichOneofArgType__priority: _TypeAlias = _typing.Literal["_priority", b"_priority"]  # noqa: Y015
     _WhichOneofReturnType__scheduledStartTimestamp: _TypeAlias = _typing.Literal["scheduledStartTimestamp"]  # noqa: Y015
     _WhichOneofArgType__scheduledStartTimestamp: _TypeAlias = _typing.Literal["_scheduledStartTimestamp", b"_scheduledStartTimestamp"]  # noqa: Y015
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__parentTraceContext) -> _WhichOneofReturnType__parentTraceContext | None: ...
+    @_typing.overload
+    def WhichOneof(self, oneof_group: _WhichOneofArgType__priority) -> _WhichOneofReturnType__priority | None: ...
     @_typing.overload
     def WhichOneof(self, oneof_group: _WhichOneofArgType__scheduledStartTimestamp) -> _WhichOneofReturnType__scheduledStartTimestamp | None: ...
 

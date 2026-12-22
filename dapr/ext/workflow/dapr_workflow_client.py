@@ -29,6 +29,7 @@ from dapr.conf.helpers import GrpcEndpoint
 from dapr.ext.workflow._durabletask import client
 from dapr.ext.workflow._durabletask.internal.shared import ClientInterceptor
 from dapr.ext.workflow.logger import Logger, LoggerOptions
+from dapr.ext.workflow.priority import PriorityLevel
 from dapr.ext.workflow.util import get_grpc_channel_options, getAddress
 from dapr.ext.workflow.workflow_context import Workflow
 from dapr.ext.workflow.workflow_management import (
@@ -142,6 +143,7 @@ class DaprWorkflowClient:
         start_at: Optional[datetime] = None,
         reuse_id_policy: Optional[client.WorkflowIdReusePolicy] = None,
         app_id: Optional[str] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> str:
         """Schedules a new workflow instance for execution.
 
@@ -161,9 +163,16 @@ class DaprWorkflowClient:
             app's WorkflowAccessPolicy governs whether this operation is permitted.
             Requires a Dapr runtime with cross-app workflow support; older runtimes
             ignore app_id and apply the operation to the local app.
+            priority: The optional priority level the workflow instance starts with. Its
+            activities and child workflows inherit it unless a call sets its own. The default
+            (None) or PriorityLevel.UNSPECIFIED sets none. Requires a Dapr runtime with workflow
+            priority support; an older runtime ignores it.
 
         Returns:
             The ID of the scheduled workflow instance.
+
+        Raises:
+            ValueError: If priority is not a PriorityLevel.
         """
         # TODO(v1.21): remove reuse_id_policy — deprecated in 1.18, kept for the 3-version policy.
         if reuse_id_policy is not None:
@@ -182,6 +191,7 @@ class DaprWorkflowClient:
             start_at=start_at,
             reuse_id_policy=reuse_id_policy,
             app_id=app_id,
+            priority=priority,
         )
 
     def schedule_new_workflow_with_result(
@@ -192,6 +202,7 @@ class DaprWorkflowClient:
         instance_id: Optional[str] = None,
         start_at: Optional[datetime] = None,
         app_id: Optional[str] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> WorkflowScheduleResult:
         """Schedules a new workflow instance, and reports whether the sidecar staged it.
 
@@ -212,9 +223,14 @@ class DaprWorkflowClient:
             be scheduled immediately.
             app_id: The optional ID of another app to schedule the workflow on. See
             schedule_new_workflow.
+            priority: The optional priority level the workflow instance starts with. See
+            schedule_new_workflow.
 
         Returns:
             The ID of the scheduled workflow instance, and whether the sidecar staged the start.
+
+        Raises:
+            ValueError: If priority is not a PriorityLevel.
         """
         res = self.__obj.schedule_new_orchestration_with_result(
             _workflow_name(workflow),
@@ -222,6 +238,7 @@ class DaprWorkflowClient:
             instance_id=instance_id,
             start_at=start_at,
             app_id=app_id,
+            priority=priority,
         )
         return WorkflowScheduleResult(instance_id=res.instanceId, staged=res.staged)
 

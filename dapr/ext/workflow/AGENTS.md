@@ -17,6 +17,7 @@ dapr/ext/workflow/
 ├── workflow_management.py             # WorkflowHistoryEvent(Type), WorkflowInstanceIdPage
 ├── workflow_operation_result.py       # Results of the *_with_result client methods (staged)
 ├── retry_policy.py                    # RetryPolicy wrapper
+├── priority.py                        # PriorityLevel enum, validation into the Priority proto
 ├── util.py                            # gRPC address resolution
 ├── logger/options.py                  # LoggerOptions
 ├── logger/logger.py                   # Logger wrapper
@@ -90,6 +91,7 @@ from dapr.ext.workflow import (
     when_any,  # Race combinator — wait for first task
     alternate_name,  # Decorator to set a custom registration name
     RetryPolicy,  # Retry config for activities/child workflows
+    PriorityLevel,  # Enum: UNSPECIFIED, BACKGROUND, LOW, NORMAL, HIGH, CRITICAL
     WorkflowHistoryEvent,  # One event from an instance's execution history
     WorkflowHistoryEventType,  # Enum of history event kinds; unknown ones map to UNKNOWN
     WorkflowInstanceIdPage,  # One page of instance IDs plus the continuation token
@@ -147,7 +149,7 @@ Client for workflow lifecycle management:
 
 Constructor: `DaprWorkflowClient(host, port, logger_options, max_grpc_message_length, api_timeout_seconds, interceptors)`. `interceptors` adds gRPC client interceptors (sync `grpc` ones for the sync client, `grpc.aio` ones for the async client) to every call the client makes, ahead of the built-in timeout interceptor, matching `WorkflowRuntime(interceptors=...)`. `api_timeout_seconds` is a default deadline for this client's unary calls; it overrides `DAPR_API_TIMEOUT_SECONDS` for this client only, through `DaprClientTimeoutInterceptor(timeout_seconds)`. `None` falls back to that setting, then to no deadline. Calls that set their own timeout keep it, and `wait_for_workflow_start` / `wait_for_workflow_completion` are never given it (`_UNBOUNDED_WAIT_METHODS`); their `timeout_in_seconds` bounds them.
 
-- `schedule_new_workflow(workflow, *, input, instance_id, start_at, reuse_id_policy)` → returns `instance_id`. `reuse_id_policy` is deprecated (no effect, emits `DeprecationWarning`): an instance ID can always be reused once the existing instance is in a terminal state.
+- `schedule_new_workflow(workflow, *, input, instance_id, start_at, reuse_id_policy, app_id, priority)` → returns `instance_id`. `priority` is the level the instance starts with (see Priority below). `reuse_id_policy` is deprecated (no effect, emits `DeprecationWarning`): an instance ID can always be reused once the existing instance is in a terminal state.
 - `get_workflow_state(instance_id, *, fetch_payloads=True)` → `Optional[WorkflowState]`
 - `wait_for_workflow_start(instance_id, *, fetch_payloads, timeout_in_seconds)`
 - `wait_for_workflow_completion(instance_id, *, fetch_payloads, timeout_in_seconds)`
@@ -170,12 +172,15 @@ Constructor: `DaprWorkflowClient(host, port, logger_options, max_grpc_message_le
 Passed to workflow functions as the first argument:
 
 - `instance_id`, `current_utc_datetime`, `is_replaying` — properties
-- `call_activity(activity, *, input, retry_policy, app_id)` → `Task`
-- `call_child_workflow(workflow, *, input, instance_id, retry_policy, app_id)` → `Task`
+- `call_activity(activity, *, input, retry_policy, app_id, propagation, priority)` → `Task`
+- `call_child_workflow(workflow, *, input, instance_id, retry_policy, app_id, propagation, priority)` → `Task`
+- `schedule_new_detached_workflow(workflow, *, input, instance_id, start_at, app_id, priority)` → new instance ID (`str`, not a task: do not yield it)
 - `create_timer(fire_at)` → `Task` (accepts `datetime` or `timedelta`)
 - `wait_for_external_event(name)` → `Task`
 - `set_custom_status(status)` / `continue_as_new(new_input, *, save_events)`
 - `new_guid()` → `uuid.UUID` — deterministic across workflow replays
+
+**Priority.** `priority=PriorityLevel.X` orders work against other waiting work in the runtime. On `call_activity` and `call_child_workflow`, `None` (or `UNSPECIFIED`) inherits the calling workflow's level; on `schedule_new_detached_workflow` and `schedule_new_workflow` it sets none. Retries keep a call's level. `new_priority()` in `priority.py` turns a level into the `Priority` proto and raises `ValueError` for anything that is not a `PriorityLevel` (or its int value). The runtime treats an unknown call level as unset and rejects an unknown start level, so the SDK refuses it before sending: a workflow call fails the workflow with that `ValueError`, and the client raises it. The context methods validate before they take a sequence number, GUID or default detached ID, so a rejected call does not shift later IDs. There is no fairness weight in the SDK: it comes from the Dapr Configuration only. The start level needs a runtime with workflow priority; the per-call levels need one that reads them (dapr/dapr#11308); older runtimes ignore the fields.
 
 Module-level functions:
 - `when_all(tasks)` → `WhenAllTask` — wait for all tasks to complete

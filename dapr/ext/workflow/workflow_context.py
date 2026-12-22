@@ -21,6 +21,7 @@ from typing import Any, Callable, Generator, Optional, TypeVar, Union
 from uuid import UUID
 
 from dapr.ext.workflow._durabletask import task
+from dapr.ext.workflow.priority import PriorityLevel
 from dapr.ext.workflow.propagation import PropagatedHistory, PropagationScope
 from dapr.ext.workflow.workflow_activity_context import Activity
 
@@ -131,6 +132,7 @@ class WorkflowContext(ABC):
         input: Optional[TInput] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> task.Task[TOutput]:
         """Schedule an activity for execution.
 
@@ -148,11 +150,21 @@ class WorkflowContext(ABC):
             forwards history this workflow received from its parent;
             ``START_EVENT_ONLY`` sends only this workflow's start event. The
             default (``None``) propagates nothing.
+        priority: PriorityLevel | None
+            The priority level of this activity call. The default (``None``) or
+            ``UNSPECIFIED`` inherits this workflow's level. Retries keep the
+            level. Needs a Dapr runtime that reads per-call levels; an older one
+            ignores it.
 
         Returns
         -------
         Task
             A Durable Task that completes when the called activity function completes or fails.
+
+        Raises
+        ------
+        ValueError
+            If ``priority`` is not a ``PriorityLevel``.
         """
         pass
 
@@ -165,6 +177,7 @@ class WorkflowContext(ABC):
         instance_id: Optional[str] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> task.Task[TOutput]:
         """Schedule child-workflow function for execution.
 
@@ -185,11 +198,21 @@ class WorkflowContext(ABC):
             history this workflow received from its parent;
             ``START_EVENT_ONLY`` sends only this workflow's start event. The
             default (``None``) propagates nothing.
+        priority: PriorityLevel | None
+            The priority level the child workflow starts with. The default
+            (``None``) or ``UNSPECIFIED`` inherits this workflow's level. Retries
+            keep the level. Needs a Dapr runtime that reads per-call levels; an
+            older one ignores it.
 
         Returns
         -------
         Task
             A Durable Task that completes when the called child-workflow completes or fails.
+
+        Raises
+        ------
+        ValueError
+            If ``priority`` is not a ``PriorityLevel``.
         """
         pass
 
@@ -201,6 +224,7 @@ class WorkflowContext(ABC):
         instance_id: str | None = None,
         start_at: datetime | None = None,
         app_id: str | None = None,
+        priority: PriorityLevel | None = None,
     ) -> str:
         """Schedule a new workflow instance with no link back to this one.
 
@@ -230,9 +254,18 @@ class WorkflowContext(ABC):
             start_at: The optional time at which the new instance should start.
             app_id: The app ID that will run the new instance. Defaults to the
                 app running this workflow.
+            priority: The priority level the new instance starts with. The
+                default (``None``) or ``UNSPECIFIED`` sets none: having no
+                parent, the new instance does not inherit this workflow's level.
+                Needs a Dapr runtime that reads per-call levels; an older one
+                ignores it.
 
         Returns:
             The instance ID of the new workflow.
+
+        Raises:
+            ValueError: If ``instance_id`` is empty or ``priority`` is not a
+                ``PriorityLevel``.
         """
         raise NotImplementedError('schedule_new_detached_workflow is not supported')
 

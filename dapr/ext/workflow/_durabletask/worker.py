@@ -35,6 +35,7 @@ import dapr.ext.workflow._durabletask.internal.shared as shared
 from dapr.ext.workflow._durabletask import deterministic, task
 from dapr.ext.workflow._durabletask.internal.grpc_interceptor import DefaultClientInterceptorImpl
 from dapr.ext.workflow._durabletask.internal.shared import is_async_callable
+from dapr.ext.workflow.priority import PriorityLevel, new_priority
 from dapr.ext.workflow.propagation import PropagatedHistory, PropagationScope
 
 TInput = TypeVar('TInput')
@@ -1806,7 +1807,11 @@ class _RuntimeOrchestrationContext(
         retry_policy: Optional[task.RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> task.Task[TOutput]:
+        # Validated before the sequence number and GUID are taken, so a rejected call
+        # does not shift the IDs of later calls.
+        priority_pb = new_priority(priority)
         id = self.next_sequence_number()
         task_execution_id = str(self.new_guid())
 
@@ -1819,6 +1824,7 @@ class _RuntimeOrchestrationContext(
             app_id=app_id,
             task_execution_id=task_execution_id,
             propagation=propagation,
+            priority=priority_pb,
         )
         return self._pending_tasks.get(id, task.CompletableTask())
 
@@ -1831,7 +1837,9 @@ class _RuntimeOrchestrationContext(
         retry_policy: Optional[task.RetryPolicy] = None,
         app_id: Optional[str] = None,
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> task.Task[TOutput]:
+        priority_pb = new_priority(priority)
         id = self.next_sequence_number()
         if isinstance(orchestrator, str):
             orchestrator_name = orchestrator
@@ -1846,6 +1854,7 @@ class _RuntimeOrchestrationContext(
             instance_id=instance_id,
             app_id=app_id,
             propagation=propagation,
+            priority=priority_pb,
         )
         return self._pending_tasks.get(id, task.CompletableTask())
 
@@ -1857,6 +1866,7 @@ class _RuntimeOrchestrationContext(
         instance_id: str | None = None,
         start_at: datetime | None = None,
         app_id: str | None = None,
+        priority: PriorityLevel | None = None,
     ) -> str:
         if isinstance(orchestrator, str):
             orchestrator_name = orchestrator
@@ -1868,6 +1878,7 @@ class _RuntimeOrchestrationContext(
             raise ValueError(
                 'instance_id must not be an empty string; omit it to use the default ID'
             )
+        priority_pb = new_priority(priority)
 
         if instance_id is None:
             instance_id = f'{self.instance_id}-{self._default_detached_counter}'
@@ -1896,7 +1907,7 @@ class _RuntimeOrchestrationContext(
 
         id = self.next_sequence_number()
         self._pending_actions[id] = ph.new_create_detached_workflow_action(
-            id, orchestrator_name, instance_id, encoded_input, start_at, router
+            id, orchestrator_name, instance_id, encoded_input, start_at, router, priority_pb
         )
         # Advanced only once the action is queued, so a call that raises does not shift later calls
         # onto the wrong recorded ID.
@@ -1917,6 +1928,7 @@ class _RuntimeOrchestrationContext(
         app_id: Optional[str] = None,
         task_execution_id: str = '',
         propagation: Optional[PropagationScope] = None,
+        priority: Optional[pb.Priority] = None,
     ):
         if id is None:
             id = self.next_sequence_number()
@@ -1946,6 +1958,7 @@ class _RuntimeOrchestrationContext(
                 router,
                 task_execution_id=task_execution_id,
                 propagation_scope=propagation_scope,
+                priority=priority,
             )
         else:
             if instance_id is None:
@@ -1960,6 +1973,7 @@ class _RuntimeOrchestrationContext(
                 encoded_input,
                 router,
                 propagation_scope=propagation_scope,
+                priority=priority,
             )
         self._pending_actions[id] = action
 
@@ -1977,6 +1991,7 @@ class _RuntimeOrchestrationContext(
                     instance_id=instance_id,
                     app_id=app_id,
                     propagation=propagation,
+                    priority=priority,
                 )
         self._pending_tasks[id] = fn_task
 
@@ -2330,6 +2345,7 @@ class _OrchestrationExecutor:
                         app_id=retryable._app_id,
                         task_execution_id=retryable._task_execution_id,
                         propagation=retryable._propagation,
+                        priority=retryable._priority,
                     )
                 else:
                     ctx.resume()

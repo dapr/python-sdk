@@ -27,6 +27,7 @@ import dapr.ext.workflow._durabletask.internal.protos as pb
 from dapr.conf import settings
 from dapr.ext.workflow import (
     DaprWorkflowClient,
+    PriorityLevel,
     WorkflowOperationResult,
     WorkflowRerunResult,
     WorkflowScheduleResult,
@@ -135,11 +136,20 @@ class StagedOperationsTest(_SidecarTestMixin, unittest.TestCase):
 
     def test_result_methods_send_the_same_requests_as_the_plain_ones(self) -> None:
         self.wf_client.schedule_new_workflow_with_result(
-            'wf', input={'n': 1}, instance_id=INSTANCE_ID, app_id=TARGET_APP_ID
+            'wf',
+            input={'n': 1},
+            instance_id=INSTANCE_ID,
+            app_id=TARGET_APP_ID,
+            priority=PriorityLevel.HIGH,
         )
         start_request = self.sidecar.requests['StartInstance']
+        self.assertEqual(pb.PRIORITY_LEVEL_HIGH, start_request.priority.priorityLevel)
         self.wf_client.schedule_new_workflow(
-            'wf', input={'n': 1}, instance_id=INSTANCE_ID, app_id=TARGET_APP_ID
+            'wf',
+            input={'n': 1},
+            instance_id=INSTANCE_ID,
+            app_id=TARGET_APP_ID,
+            priority=PriorityLevel.HIGH,
         )
         self.assertEqual(start_request, self.sidecar.requests['StartInstance'])
 
@@ -209,6 +219,22 @@ class AsyncStagedOperationsTest(_SidecarTestMixin, unittest.IsolatedAsyncioTestC
                     INSTANCE_ID, 3, new_instance_id=NEW_INSTANCE_ID
                 )
                 self.assertEqual(WorkflowRerunResult(NEW_INSTANCE_ID, staged), rerun_result)
+
+    async def test_start_sends_the_priority(self) -> None:
+        await self.wf_client.schedule_new_workflow(
+            'wf', instance_id=INSTANCE_ID, priority=PriorityLevel.LOW
+        )
+        start_request = self.sidecar.requests['StartInstance']
+        self.assertEqual(pb.PRIORITY_LEVEL_LOW, start_request.priority.priorityLevel)
+
+        await self.wf_client.schedule_new_workflow_with_result(
+            'wf', instance_id=INSTANCE_ID, priority=PriorityLevel.CRITICAL
+        )
+        start_request = self.sidecar.requests['StartInstance']
+        self.assertEqual(pb.PRIORITY_LEVEL_CRITICAL, start_request.priority.priorityLevel)
+
+        await self.wf_client.schedule_new_workflow('wf', instance_id=INSTANCE_ID)
+        self.assertFalse(self.sidecar.requests['StartInstance'].HasField('priority'))
 
     async def test_plain_methods_keep_their_return_values_when_staged(self) -> None:
         self.sidecar.staged = True

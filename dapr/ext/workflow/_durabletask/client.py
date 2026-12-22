@@ -26,6 +26,7 @@ import dapr.ext.workflow._durabletask.internal.protos as pb
 import dapr.ext.workflow._durabletask.internal.shared as shared
 from dapr.ext.workflow._durabletask import task
 from dapr.ext.workflow._durabletask.internal.grpc_interceptor import DefaultClientInterceptorImpl
+from dapr.ext.workflow.priority import PriorityLevel, new_priority
 
 
 class _TransientTimeout(Exception):
@@ -307,6 +308,7 @@ class TaskHubGrpcClient:
         start_at: Optional[datetime] = None,
         reuse_id_policy: Optional[WorkflowIdReusePolicy] = None,
         app_id: Optional[str] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> str:
         res = self.schedule_new_orchestration_with_result(
             orchestrator,
@@ -314,6 +316,7 @@ class TaskHubGrpcClient:
             instance_id=instance_id,
             start_at=start_at,
             app_id=app_id,
+            priority=priority,
         )
         return res.instanceId
 
@@ -325,13 +328,18 @@ class TaskHubGrpcClient:
         instance_id: Optional[str] = None,
         start_at: Optional[datetime] = None,
         app_id: Optional[str] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> pb.CreateInstanceResponse:
         """Like schedule_new_orchestration, but returns the sidecar's whole response.
 
         The response carries ``staged`` next to the instance ID. It takes no
         reuse_id_policy, which is deprecated and never reaches the sidecar.
+
+        Raises:
+            ValueError: If ``priority`` is not a ``PriorityLevel``.
         """
         name = orchestrator if isinstance(orchestrator, str) else task.get_name(orchestrator)
+        priority_pb = new_priority(priority)
 
         input_pb = (
             wrappers_pb2.StringValue(value=shared.to_json(input)) if input is not None else None
@@ -344,6 +352,7 @@ class TaskHubGrpcClient:
             scheduledStartTimestamp=helpers.new_timestamp(start_at) if start_at else None,
             version=wrappers_pb2.StringValue(value=''),
             router=new_task_router(app_id),
+            priority=priority_pb,
         )
 
         self._logger.info(f"Starting new '{name}' instance with ID = '{req.instanceId}'.")

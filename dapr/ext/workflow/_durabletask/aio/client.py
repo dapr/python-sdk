@@ -44,6 +44,7 @@ from dapr.ext.workflow._durabletask.client import (
     new_orchestration_state,
     new_task_router,
 )
+from dapr.ext.workflow.priority import PriorityLevel, new_priority
 
 # If `opentelemetry-instrumentation-grpc` is available, enable the gRPC client interceptor
 try:
@@ -118,6 +119,7 @@ class AsyncTaskHubGrpcClient:
         start_at: Optional[datetime] = None,
         reuse_id_policy: Optional[WorkflowIdReusePolicy] = None,
         app_id: Optional[str] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> str:
         res = await self.schedule_new_orchestration_with_result(
             orchestrator,
@@ -125,6 +127,7 @@ class AsyncTaskHubGrpcClient:
             instance_id=instance_id,
             start_at=start_at,
             app_id=app_id,
+            priority=priority,
         )
         return res.instanceId
 
@@ -136,13 +139,18 @@ class AsyncTaskHubGrpcClient:
         instance_id: Optional[str] = None,
         start_at: Optional[datetime] = None,
         app_id: Optional[str] = None,
+        priority: Optional[PriorityLevel] = None,
     ) -> pb.CreateInstanceResponse:
         """Like schedule_new_orchestration, but returns the sidecar's whole response.
 
         The response carries ``staged`` next to the instance ID. It takes no
         reuse_id_policy, which is deprecated and never reaches the sidecar.
+
+        Raises:
+            ValueError: If ``priority`` is not a ``PriorityLevel``.
         """
         name = orchestrator if isinstance(orchestrator, str) else task.get_name(orchestrator)
+        priority_pb = new_priority(priority)
 
         req = pb.CreateInstanceRequest(
             name=name,
@@ -153,6 +161,7 @@ class AsyncTaskHubGrpcClient:
             scheduledStartTimestamp=helpers.new_timestamp(start_at) if start_at else None,
             version=helpers.get_string_value(None),
             router=new_task_router(app_id),
+            priority=priority_pb,
         )
 
         self._logger.info(f"Starting new '{name}' instance with ID = '{req.instanceId}'.")
