@@ -58,8 +58,17 @@ class _FakeSearchClient:
         return results
 
     def delete_documents(self, documents):
+        if len(documents) > 1000:
+            raise ValueError('Azure AI Search accepts at most 1000 actions per request')
+        results = []
         for doc in documents:
-            self.documents.pop(doc['id'], None)
+            key = doc['id']
+            succeeded = key not in self._fail_keys_once
+            if succeeded:
+                self.documents.pop(key, None)
+            self._fail_keys_once.discard(key)
+            results.append(_FakeIndexingResult(key, succeeded=succeeded))
+        return results
 
     def get_document_count(self):
         return len(self.documents)
@@ -296,6 +305,33 @@ class AzureAISearchVectorStoreDeleteDocumentTest(unittest.TestCase):
         documents = search_clients['company-knowledge-2026-09'].documents
         self.assertNotIn('c1', documents)
         self.assertIn('c2', documents)
+
+    def test_deletes_every_chunk_of_a_document_with_more_than_one_page_of_chunks(self):
+        store, _client, search_clients = _store()
+        store.upsert(
+            [
+                *(_record(f'c{i}', document_id='doc-1') for i in range(2500)),
+                _record('other', document_id='doc-2'),
+            ],
+            version='2026-09',
+        )
+        store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(list(search_clients['company-knowledge-2026-09'].documents), ['other'])
+
+    def test_raises_when_the_service_reports_a_failed_delete_and_a_retry_finishes_it(self):
+        store, _client, search_clients = _store()
+        store.upsert(
+            [_record('c1', document_id='doc-1'), _record('c2', document_id='doc-1')],
+            version='2026-09',
+        )
+        search_client = search_clients['company-knowledge-2026-09']
+        search_client._fail_keys_once = {'c2'}
+        with self.assertRaises(TransientVectorStoreError):
+            store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(list(search_client.documents), ['c2'])
+
+        store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(search_client.documents, {})
 
 
 class AzureAISearchVectorStoreValidateVersionTest(unittest.TestCase):

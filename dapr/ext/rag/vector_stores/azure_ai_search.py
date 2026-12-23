@@ -110,6 +110,9 @@ _HNSW_ALGORITHM_NAME = 'rag-hnsw'
 _MANAGEMENT_API_VERSION = '2026-04-01'
 _MANAGEMENT_REQUEST_TIMEOUT_SECONDS = 30.0
 
+# Azure AI Search accepts at most 1000 actions in one indexing request.
+_MAX_DELETE_BATCH_SIZE = 1000
+
 # Classified by exception *name*, not `isinstance` against the azure-core
 # classes above: when azure-core isn't installed, every name in that
 # try/except aliases to the same `Exception`, which would make an isinstance
@@ -332,17 +335,30 @@ class AzureAISearchVectorStore(VectorIndex):
         index_name = self._index_name_for(version)
         search_client = self._search_client(index_name)
         try:
+            # No `top`: it caps the whole result set, not just one page. The SDK
+            # follows the service's continuation tokens when it is left out.
             matches = search_client.search(
                 search_text='*',
                 filter=f"source_document_id eq '{_escape_odata_string(document_id)}'",
                 select=['id'],
-                top=1000,
+                order_by=['chunk_ordinal'],
             )
+            # Read every page before deleting, since deletes would shift later pages.
             keys = [match['id'] for match in matches]
-            if keys:
-                search_client.delete_documents(documents=[{'id': key} for key in keys])
+            failed_keys = [
+                result.key
+                for batch in _batched(keys, _MAX_DELETE_BATCH_SIZE)
+                for result in search_client.delete_documents(documents=[{'id': k} for k in batch])
+                if not result.succeeded
+            ]
         except Exception as exc:
             raise self._classify(exc) from exc
+        if failed_keys:
+            # The SDK reports per-document failures in its results instead of raising.
+            raise TransientVectorStoreError(
+                f'{len(failed_keys)} of {len(keys)} chunk(s) of {document_id!r} could not be '
+                f'deleted from index {index_name!r}'
+            )
 
     def validate_version(self, version: str) -> ValidationResult:
         index_name = self._index_name_for(version)
