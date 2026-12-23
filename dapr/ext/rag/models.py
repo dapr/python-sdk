@@ -370,6 +370,9 @@ class EmbedProgressRecord:
     pipeline_fingerprint: str
     total_batches: int
     completed_batch_indices: list[int] = field(default_factory=list)
+    batch_size: Optional[int] = None
+    """The `embedding_batch_size` the indices refer to. `None` in records written
+    before this field existed, which are treated as not resumable."""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

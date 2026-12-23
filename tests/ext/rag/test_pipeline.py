@@ -153,6 +153,7 @@ class _FakeVectorStore(VectorIndex):
     def __init__(self, index_name='company-knowledge'):
         self._index_name = index_name
         self.upserted: list[tuple] = []  # (version, VectorRecord)
+        self.stored: dict[tuple, VectorRecord] = {}  # what a real store would hold now
         self.deleted: list[tuple] = []
         self.activate_version_calls: list[tuple] = []  # (version, previous_version)
         self.foundry_iq_registration_calls: list[dict] = []
@@ -184,13 +185,22 @@ class _FakeVectorStore(VectorIndex):
     def store_type(self):
         return 'fake-store'
 
+    def stored_contents(self):
+        return sorted(record.content for record in self.stored.values())
+
     def upsert(self, records, version):
         records = list(records)
+        self.stored.update({(version, r.chunk_id): r for r in records})
         self.upserted.extend((version, r) for r in records)
         return UpsertResult(upserted_count=len(records), version=version)
 
     def delete_document(self, document_id, version):
         self.deleted.append((version, document_id))
+        self.stored = {
+            key: record
+            for key, record in self.stored.items()
+            if not (key[0] == version and record.document_id == document_id)
+        }
 
     def validate_version(self, version):
         chunks = [r for v, r in self.upserted if v == version]
@@ -933,6 +943,84 @@ class ActivityProcessDocumentTest(unittest.TestCase):
         self.assertEqual(
             embedder.calls, [['first sentence'], ['second sentence'], ['second sentence']]
         )
+
+    def test_a_larger_batch_size_on_resume_does_not_lose_chunks(self):
+        # Batch 0 covers one chunk at size 1 but all four at size 4, so the
+        # recorded index must not be reused.
+        dapr_client, vector_store = _FakeDaprClient(), _FakeVectorStore()
+        source = _FakeSource(content_by_id={'doc-1': b'a|b|c|d'})
+
+        def process(batch_size, fail_on_texts=()):
+            pipeline = _pipeline(
+                source=source,
+                embedder=_FakeEmbedder(fail_on_texts=fail_on_texts),
+                vector_store=vector_store,
+                dapr_client=dapr_client,
+                config=PipelineConfig(embedding_batch_size=batch_size),
+            )
+            raw = self._base_raw(
+                _work_item('doc-1'), pipeline_fingerprint=pipeline._pipeline_fingerprint
+            )
+            return pipeline._activity_process_document(_activity_ctx(), raw)
+
+        with self.assertRaises(TransientEmbeddingError):
+            process(batch_size=1, fail_on_texts={'b'})
+        self.assertEqual(vector_store.stored_contents(), ['a'])
+
+        outcome = process(batch_size=4)
+
+        self.assertEqual(outcome['embedded_chunk_count'], 4)
+        self.assertEqual(vector_store.stored_contents(), ['a', 'b', 'c', 'd'])
+
+    def test_content_change_after_a_partial_run_removes_the_partial_chunks(self):
+        source = _FakeSource(content_by_id={'doc-1': b'old one|old two'})
+        embedder = _FakeEmbedder(fail_on_texts={'old two'})
+        vector_store = _FakeVectorStore()
+        pipeline = _pipeline(
+            source=source,
+            embedder=embedder,
+            vector_store=vector_store,
+            config=PipelineConfig(embedding_batch_size=1),
+        )
+        raw = self._base_raw(
+            _work_item('doc-1'), pipeline_fingerprint=pipeline._pipeline_fingerprint
+        )
+        with self.assertRaises(TransientEmbeddingError):
+            pipeline._activity_process_document(_activity_ctx(), raw)
+        self.assertEqual(vector_store.stored_contents(), ['old one'])
+
+        source._content_by_id['doc-1'] = b'new one|new two'
+        pipeline._activity_process_document(_activity_ctx(), raw)
+
+        self.assertEqual(vector_store.stored_contents(), ['new one', 'new two'])
+
+    def test_content_reverted_after_a_failed_update_is_indexed_again(self):
+        # Fails on the first or the second new chunk: before or after the update
+        # has recorded any progress of its own.
+        for failing_text in ('new one', 'new two'):
+            with self.subTest(failing_text=failing_text):
+                source = _FakeSource(content_by_id={'doc-1': b'old one|old two'})
+                vector_store = _FakeVectorStore()
+                pipeline = _pipeline(
+                    source=source,
+                    embedder=_FakeEmbedder(fail_on_texts={failing_text}),
+                    vector_store=vector_store,
+                    config=PipelineConfig(embedding_batch_size=1),
+                )
+                raw = self._base_raw(
+                    _work_item('doc-1'), pipeline_fingerprint=pipeline._pipeline_fingerprint
+                )
+                pipeline._activity_process_document(_activity_ctx(), raw)
+
+                source._content_by_id['doc-1'] = b'new one|new two'
+                with self.assertRaises(TransientEmbeddingError):
+                    pipeline._activity_process_document(_activity_ctx(), raw)
+
+                source._content_by_id['doc-1'] = b'old one|old two'
+                outcome = pipeline._activity_process_document(_activity_ctx(), raw)
+
+                self.assertEqual(outcome['status'], DocumentOutcomeStatus.COMPLETED.value)
+                self.assertEqual(vector_store.stored_contents(), ['old one', 'old two'])
 
     def test_a_document_changed_since_discovery_becomes_a_failed_outcome_not_an_exception(self):
         # DocumentChangedError is non-retryable: the manifest's recorded etag
