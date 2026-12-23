@@ -251,6 +251,16 @@ class AzureAISearchVectorStoreConstructionTest(unittest.TestCase):
                 alias_transport=_FakeAliasTransport({}),
             )
 
+    def test_rejects_delete_poll_attempts_below_one(self):
+        for attempts in (0, -1):
+            with self.subTest(attempts=attempts):
+                with self.assertRaisesRegex(ValueError, 'delete_poll_attempts'):
+                    _store(delete_poll_attempts=attempts)
+
+    def test_rejects_negative_delete_poll_interval(self):
+        with self.assertRaisesRegex(ValueError, 'delete_poll_interval_seconds'):
+            _store(delete_poll_interval_seconds=-0.1)
+
     def test_alias_name_defaults_to_active_suffix(self):
         store, _client, _search = _store()
         self.assertEqual(store.alias_name, 'company-knowledge-active')

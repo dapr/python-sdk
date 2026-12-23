@@ -260,8 +260,20 @@ class AzureAISearchVectorStore(VectorIndex):
                 installed and no `alias_transport` was given; or
                 `azure-identity` is needed to build the default credential
                 and is not installed.
-            ValueError: `index_client` was given without `search_client_factory`.
+            ValueError: `index_client` was given without `search_client_factory`,
+                `delete_poll_attempts` is below 1, or
+                `delete_poll_interval_seconds` is negative.
         """
+        if delete_poll_attempts < 1:
+            raise ValueError(
+                f'delete_poll_attempts must be at least 1, got {delete_poll_attempts}.'
+            )
+        if delete_poll_interval_seconds < 0:
+            raise ValueError(
+                'delete_poll_interval_seconds must not be negative, '
+                f'got {delete_poll_interval_seconds}.'
+            )
+
         self._endpoint = endpoint.rstrip('/')
         self._index_base_name = index_base_name
         self._alias_name = alias_name or f'{index_base_name}-active'
