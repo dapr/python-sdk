@@ -46,8 +46,9 @@ class _FakeSearchClient:
         self._fail_keys_once = set(fail_keys_once)
         self.search_calls: list[dict] = []
         self.delete_status_by_key: dict[str, int] = {}
-        self.keys_missed_by_next_search: set[str] = set()
-        self.deletes_are_searchable = True
+        self.searches_missing_key: dict[str, int] = {}
+        self.searches_until_deletes_show = 0
+        self._deleted_but_searchable: dict[str, dict] = {}
 
     def merge_or_upload_documents(self, documents):
         self.upload_calls.append(documents)
@@ -70,8 +71,8 @@ class _FakeSearchClient:
             key = doc['id']
             status_code = self.delete_status_by_key.get(key, 200)
             succeeded = status_code == 200
-            if succeeded and self.deletes_are_searchable:
-                self.documents.pop(key, None)
+            if succeeded and key in self.documents:
+                self._deleted_but_searchable[key] = self.documents.pop(key)
             results.append(_FakeIndexingResult(key, succeeded, status_code))
         return results
 
@@ -80,7 +81,12 @@ class _FakeSearchClient:
 
     def search(self, **kwargs):
         self.search_calls.append(kwargs)
-        keys_missed, self.keys_missed_by_next_search = self.keys_missed_by_next_search, set()
+        search_number = len(self.search_calls)
+        if search_number > self.searches_until_deletes_show:
+            self._deleted_but_searchable.clear()
+        keys_missed = {
+            key for key, count in self.searches_missing_key.items() if search_number <= count
+        }
         return self._paged_results(kwargs, keys_missed)
 
     def _paged_results(self, kwargs, keys_missed):
@@ -97,7 +103,7 @@ class _FakeSearchClient:
     def _matching_rows(self, kwargs, keys_missed):
         rows = []
         filter_expr = kwargs.get('filter')
-        for doc in self.documents.values():
+        for doc in [*self.documents.values(), *self._deleted_but_searchable.values()]:
             if doc['id'] in keys_missed:
                 continue
             if filter_expr and not _matches_filter(doc, filter_expr):
@@ -212,6 +218,7 @@ def _store(
         index_client=index_client,
         search_client_factory=factory,
         alias_transport=_FakeAliasTransport(aliases, knowledge_sources),
+        delete_poll_interval_seconds=0.0,
     )
     kwargs.update(overrides)
     return AzureAISearchVectorStore(**kwargs), index_client, search_clients
@@ -344,24 +351,36 @@ class AzureAISearchVectorStoreDeleteDocumentTest(unittest.TestCase):
             self.assertEqual(search_call['order_by'], ['chunk_ordinal'])
             self.assertNotIn('top', search_call)
 
-    def test_searches_again_for_chunks_missed_between_pages(self):
+    def test_finds_a_chunk_missed_repeatedly_while_deletes_are_not_visible_yet(self):
         store, _client, search_clients = _store()
         # Two versions of the content can be stored at once, so ordinals can repeat.
         store.upsert(
             [_record('old', chunk_ordinal=0), _record('new', chunk_ordinal=0)], version='2026-09'
         )
         search_client = search_clients['company-knowledge-2026-09']
-        search_client.keys_missed_by_next_search = {'new'}
+        search_client.searches_missing_key = {'new': 2}
+        search_client.searches_until_deletes_show = 2
         store.delete_document('doc-1', version='2026-09')
         self.assertEqual(search_client.documents, {})
 
-    def test_stops_when_search_still_returns_deleted_chunks(self):
-        store, _client, search_clients = _store()
+    def test_raises_when_chunks_are_still_searchable_after_the_last_attempt(self):
+        store, _client, search_clients = _store(
+            delete_poll_attempts=3, delete_poll_interval_seconds=0.5
+        )
         store.upsert([_record('c1')], version='2026-09')
         search_client = search_clients['company-knowledge-2026-09']
-        search_client.deletes_are_searchable = False
-        store.delete_document('doc-1', version='2026-09')
-        self.assertEqual(len(search_client.search_calls), 2)
+        search_client.searches_until_deletes_show = 3
+        with mock.patch('dapr.ext.rag.vector_stores.azure_ai_search.time.sleep') as sleep:
+            with self.assertRaises(TransientVectorStoreError):
+                store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(len(search_client.search_calls), 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.5), mock.call(0.5)])
+
+    def test_does_not_wait_when_the_document_has_no_chunks(self):
+        store, _client, _search_clients = _store()
+        with mock.patch('dapr.ext.rag.vector_stores.azure_ai_search.time.sleep') as sleep:
+            store.delete_document('doc-1', version='2026-09')
+        sleep.assert_not_called()
 
     def test_raises_when_the_service_reports_a_failed_delete_and_a_retry_finishes_it(self):
         store, _client, search_clients = _store()

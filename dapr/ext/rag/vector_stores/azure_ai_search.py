@@ -200,6 +200,8 @@ class AzureAISearchVectorStore(VectorIndex):
         max_batch_retries: int = 3,
         alias_poll_attempts: int = 5,
         alias_poll_interval_seconds: float = 1.0,
+        delete_poll_attempts: int = 5,
+        delete_poll_interval_seconds: float = 1.0,
         index_client: Optional[Any] = None,
         search_client_factory: Optional[Callable[[str], Any]] = None,
         alias_transport: Optional[Any] = None,
@@ -233,6 +235,9 @@ class AzureAISearchVectorStore(VectorIndex):
                 the alias mapping after switching it, waiting for the
                 propagation Azure AI Search documents for alias updates.
             alias_poll_interval_seconds: Delay between alias-mapping checks.
+            delete_poll_attempts: How many times `delete_document` searches for
+                a document's chunks before giving up on seeing none left.
+            delete_poll_interval_seconds: Delay between those searches.
             index_client: A pre-built `SearchIndexClient` (index administration)
                 to use instead of constructing one -- bypasses the
                 `azure-search-documents` dependency check, which is how tests
@@ -266,6 +271,8 @@ class AzureAISearchVectorStore(VectorIndex):
         self._max_batch_retries = max_batch_retries
         self._alias_poll_attempts = alias_poll_attempts
         self._alias_poll_interval_seconds = alias_poll_interval_seconds
+        self._delete_poll_attempts = delete_poll_attempts
+        self._delete_poll_interval_seconds = delete_poll_interval_seconds
         self._ensured_indexes: set[str] = set()
         self._search_clients: dict[str, Any] = {}
 
@@ -341,15 +348,36 @@ class AzureAISearchVectorStore(VectorIndex):
         return UpsertResult(upserted_count=upserted_count, version=version)
 
     def delete_document(self, document_id: str, version: str) -> None:
+        """Deletes a document's chunks and waits until a search finds none.
+
+        One search is not proof that every chunk was found: `chunk_ordinal` repeats
+        when chunks from two versions of the content are stored, and ties can move
+        between result pages. Deleted chunks also stay searchable for a short time.
+
+        Raises:
+            TransientVectorStoreError: Chunks were still searchable after
+                `delete_poll_attempts` searches, or a delete failed transiently.
+            VectorStoreError: A search or delete failed non-transiently.
+        """
         index_name = self._index_name_for(version)
         search_client = self._search_client(index_name)
-        attempted_keys: set[str] = set()
-        # `chunk_ordinal` repeats when chunks from two versions of the content are
-        # stored, and ties can move between pages, so one pass may miss a chunk.
-        # Skipping attempted keys ends the loop when search results lag behind deletes.
-        while new_keys := self._find_chunk_keys(search_client, document_id) - attempted_keys:
-            self._delete_chunks(search_client, sorted(new_keys))
-            attempted_keys |= new_keys
+        keys_found: set[str] = set()
+        keys_deleted: set[str] = set()
+        for attempt in range(self._delete_poll_attempts):
+            if attempt > 0:
+                time.sleep(self._delete_poll_interval_seconds)
+            keys_found = self._find_chunk_keys(search_client, document_id)
+            if not keys_found:
+                return
+            keys_pending = keys_found - keys_deleted
+            if keys_pending:
+                self._delete_chunks(search_client, sorted(keys_pending))
+                keys_deleted |= keys_pending
+
+        raise TransientVectorStoreError(
+            f'{len(keys_found)} chunk(s) of {document_id!r} were still searchable in index '
+            f'{index_name!r} after {self._delete_poll_attempts} search(es)'
+        )
 
     def validate_version(self, version: str) -> ValidationResult:
         index_name = self._index_name_for(version)
