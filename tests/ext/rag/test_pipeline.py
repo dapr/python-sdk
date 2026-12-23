@@ -154,6 +154,7 @@ class _FakeVectorStore(VectorIndex):
         self._index_name = index_name
         self.upserted: list[tuple] = []  # (version, VectorRecord)
         self.stored: dict[tuple, VectorRecord] = {}  # what a real store would hold now
+        self.fail_next_delete = False
         self.deleted: list[tuple] = []
         self.activate_version_calls: list[tuple] = []  # (version, previous_version)
         self.foundry_iq_registration_calls: list[dict] = []
@@ -195,6 +196,9 @@ class _FakeVectorStore(VectorIndex):
         return UpsertResult(upserted_count=len(records), version=version)
 
     def delete_document(self, document_id, version):
+        if self.fail_next_delete:
+            self.fail_next_delete = False
+            raise TransientVectorStoreError('simulated delete failure')
         self.deleted.append((version, document_id))
         self.stored = {
             key: record
@@ -1021,6 +1025,35 @@ class ActivityProcessDocumentTest(unittest.TestCase):
 
                 self.assertEqual(outcome['status'], DocumentOutcomeStatus.COMPLETED.value)
                 self.assertEqual(vector_store.stored_contents(), ['old one', 'old two'])
+
+    def test_a_failed_delete_is_retried_before_new_chunks_are_written(self):
+        state_keys = {'pipeline_id': 'company-knowledge', 'version': '2026-09'}
+        for has_progress in (True, False):
+            with self.subTest(has_progress=has_progress):
+                source = _FakeSource(content_by_id={'doc-1': b'old one|old two'})
+                vector_store = _FakeVectorStore()
+                pipeline = _pipeline(source=source, vector_store=vector_store)
+                raw = self._base_raw(
+                    _work_item('doc-1'), pipeline_fingerprint=pipeline._pipeline_fingerprint
+                )
+                pipeline._activity_process_document(_activity_ctx(), raw)
+                if not has_progress:
+                    pipeline._state.delete_embed_progress(**state_keys, document_id='doc-1')
+
+                source._content_by_id['doc-1'] = b'new one|new two'
+                vector_store.fail_next_delete = True
+                with self.assertRaises(TransientVectorStoreError):
+                    pipeline._activity_process_document(_activity_ctx(), raw)
+
+                completion = pipeline._state.read_completion(**state_keys, document_id='doc-1')
+                progress = pipeline._state.read_embed_progress(**state_keys, document_id='doc-1')
+                self.assertIsNone(completion)
+                self.assertIsNotNone(progress)
+                self.assertEqual(progress.completed_batch_indices, [])
+                self.assertEqual(vector_store.stored_contents(), ['old one', 'old two'])
+
+                pipeline._activity_process_document(_activity_ctx(), raw)
+                self.assertEqual(vector_store.stored_contents(), ['new one', 'new two'])
 
     def test_a_document_changed_since_discovery_becomes_a_failed_outcome_not_an_exception(self):
         # DocumentChangedError is non-retryable: the manifest's recorded etag

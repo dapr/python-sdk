@@ -290,6 +290,12 @@ key schema) in [`dapr/ext/rag/AGENTS.md`](../../dapr/ext/rag/AGENTS.md#idempoten
    tracked per batch, so "crashed mid-embedding" never loses or duplicates more than one in-flight
    batch's worth of work.
 
+**Upgrading or rolling back workers.** Embedding progress records include a `batch_size` field that
+earlier releases cannot read: a worker on an earlier release fails with a `TypeError` when it has to
+resume or update a document whose progress was written by a newer one. Let ingestion runs finish,
+then upgrade all workers together. After a rollback, build under a new version string instead of
+re-running one that a newer worker wrote to.
+
 Retryable failures (throttling, timeouts, transient 5xx) are retried by the workflow's own
 `RetryPolicy` with exponential backoff (`PipelineConfig.first_retry_interval_seconds`/
 `backoff_coefficient`/`max_retry_interval_seconds`/`max_activity_attempts`); non-retryable failures

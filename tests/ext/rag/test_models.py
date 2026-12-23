@@ -125,6 +125,16 @@ class EmbedProgressRecordTest(unittest.TestCase):
         self.assertEqual(restored, record)
         self.assertEqual(restored.completed_batch_indices, [0, 1])
 
+    def test_from_dict_ignores_keys_from_a_newer_release(self):
+        record = EmbedProgressRecord(
+            document_id='doc-1',
+            source_content_hash='content-hash',
+            pipeline_fingerprint='fingerprint',
+            total_batches=2,
+        )
+        restored = EmbedProgressRecord.from_dict({**record.to_dict(), 'added_later': 'x'})
+        self.assertEqual(restored, record)
+
 
 class PipelineStatusTest(unittest.TestCase):
     def test_round_trips_including_nested_failures(self):

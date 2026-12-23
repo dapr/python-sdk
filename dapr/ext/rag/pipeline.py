@@ -944,18 +944,21 @@ class DurableRAGPipeline:
             and progress.source_content_hash == content_hash
             and progress.pipeline_fingerprint == pipeline_fingerprint
         )
-        if not same_recipe:
-            if prior is not None or progress is not None:
-                # Chunks from different content or a different parser/splitter/
-                # embedding config may already be in this version, either from a
-                # completed run or from one that stopped partway. Their chunk IDs
-                # differ from the new ones, so upserts won't overwrite them.
-                self._discard_previous_chunks(
-                    pipeline_id=pipeline_id,
-                    version=version,
-                    document_id=work_item.document_id,
-                    progress=progress,
-                )
+        if progress is None and prior is not None:
+            progress = EmbedProgressRecord(
+                document_id=work_item.document_id,
+                source_content_hash=prior.source_content_hash,
+                pipeline_fingerprint=prior.pipeline_fingerprint,
+                total_batches=0,
+            )
+        if progress is not None and not same_recipe:
+            # Chunks from different content or a different parser/splitter/
+            # embedding config may already be in this version, either from a
+            # completed run or from one that stopped partway. Their chunk IDs
+            # differ from the new ones, so upserts won't overwrite them.
+            self._discard_previous_chunks(
+                pipeline_id=pipeline_id, version=version, progress=progress
+            )
         if (
             not same_recipe
             or progress is None
@@ -1075,27 +1078,24 @@ class DurableRAGPipeline:
         *,
         pipeline_id: str,
         version: str,
-        document_id: str,
-        progress: Optional[EmbedProgressRecord],
+        progress: EmbedProgressRecord,
     ) -> None:
         """Deletes a document's chunks along with the records that vouch for them.
 
         The records go first. If the process stops after the chunks are deleted, a
         leftover completion or progress record would make a later run skip chunks
         that no longer exist (e.g. when the source is reverted to its old content).
-        Progress is emptied rather than removed so that a retry still knows this
-        document may have chunks to delete.
+        Emptied progress is written before anything is deleted, so that a retry
+        still knows this document may have chunks to delete.
         """
-        self._state.delete_completion(
-            pipeline_id=pipeline_id, version=version, document_id=document_id
+        progress_emptied = dataclasses.replace(progress, completed_batch_indices=[])
+        self._state.write_embed_progress(
+            pipeline_id=pipeline_id, version=version, record=progress_emptied
         )
-        if progress is not None:
-            self._state.write_embed_progress(
-                pipeline_id=pipeline_id,
-                version=version,
-                record=dataclasses.replace(progress, completed_batch_indices=[]),
-            )
-        self._vector_store.delete_document(document_id, version)
+        self._state.delete_completion(
+            pipeline_id=pipeline_id, version=version, document_id=progress.document_id
+        )
+        self._vector_store.delete_document(progress.document_id, version)
 
     def _activity_validate_version(self, ctx: WorkflowActivityContext, raw: dict) -> dict:
         pipeline_id, version = raw['pipeline_id'], raw['version']

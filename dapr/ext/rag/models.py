@@ -379,7 +379,9 @@ class EmbedProgressRecord:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> 'EmbedProgressRecord':
-        payload = dict(data)
+        """Builds a record, ignoring keys written by a newer release."""
+        known_names = {known_field.name for known_field in dataclasses.fields(cls)}
+        payload = {key: value for key, value in data.items() if key in known_names}
         payload['completed_batch_indices'] = list(payload.get('completed_batch_indices', []))
         return cls(**payload)
 
