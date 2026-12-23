@@ -33,9 +33,10 @@ class ResourceNotFoundError(Exception):
 
 
 class _FakeIndexingResult:
-    def __init__(self, key, succeeded):
+    def __init__(self, key, succeeded, status_code=200):
         self.key = key
         self.succeeded = succeeded
+        self.status_code = status_code
 
 
 class _FakeSearchClient:
@@ -43,6 +44,11 @@ class _FakeSearchClient:
         self.documents: dict[str, dict] = {}
         self.upload_calls: list[list[dict]] = []
         self._fail_keys_once = set(fail_keys_once)
+        self.search_calls: list[dict] = []
+        self.delete_status_by_key: dict[str, int] = {}
+        self.searches_missing_key: dict[str, int] = {}
+        self.searches_until_deletes_show = 0
+        self._deleted_but_searchable: dict[str, dict] = {}
 
     def merge_or_upload_documents(self, documents):
         self.upload_calls.append(documents)
@@ -58,16 +64,48 @@ class _FakeSearchClient:
         return results
 
     def delete_documents(self, documents):
+        if len(documents) > 1000:
+            raise ValueError('Azure AI Search accepts at most 1000 actions per request')
+        results = []
         for doc in documents:
-            self.documents.pop(doc['id'], None)
+            key = doc['id']
+            status_code = self.delete_status_by_key.get(key, 200)
+            succeeded = status_code == 200
+            if succeeded and key in self.documents:
+                self._deleted_but_searchable[key] = self.documents.pop(key)
+            results.append(_FakeIndexingResult(key, succeeded, status_code))
+        return results
 
     def get_document_count(self):
         return len(self.documents)
 
     def search(self, **kwargs):
+        self.search_calls.append(kwargs)
+        search_number = len(self.search_calls)
+        if search_number > self.searches_until_deletes_show:
+            self._deleted_but_searchable.clear()
+        keys_missed = {
+            key for key, count in self.searches_missing_key.items() if search_number <= count
+        }
+        return self._paged_results(kwargs, keys_missed)
+
+    def _paged_results(self, kwargs, keys_missed):
+        """Yields results 50 at a time, querying again with a higher skip for each page
+        like the real service, so deleting between pages would skip documents."""
+        limit = kwargs.get('top') or float('inf')
+        skip = 0
+        while page := self._matching_rows(kwargs, keys_missed)[skip : min(skip + 50, limit)]:
+            yield from page
+            skip += len(page)
+            if skip >= limit:
+                return
+
+    def _matching_rows(self, kwargs, keys_missed):
         rows = []
         filter_expr = kwargs.get('filter')
-        for doc in self.documents.values():
+        for doc in [*self.documents.values(), *self._deleted_but_searchable.values()]:
+            if doc['id'] in keys_missed:
+                continue
             if filter_expr and not _matches_filter(doc, filter_expr):
                 continue
             row = dict(doc)
@@ -76,8 +114,7 @@ class _FakeSearchClient:
             if select:
                 row = {k: v for k, v in row.items() if k in select or k.startswith('@search.')}
             rows.append(row)
-        top = kwargs.get('top')
-        return iter(rows[:top] if top else rows)
+        return rows
 
     def close(self):
         pass
@@ -181,6 +218,7 @@ def _store(
         index_client=index_client,
         search_client_factory=factory,
         alias_transport=_FakeAliasTransport(aliases, knowledge_sources),
+        delete_poll_interval_seconds=0.0,
     )
     kwargs.update(overrides)
     return AzureAISearchVectorStore(**kwargs), index_client, search_clients
@@ -212,6 +250,16 @@ class AzureAISearchVectorStoreConstructionTest(unittest.TestCase):
                 index_client=_FakeSearchIndexClient(),
                 alias_transport=_FakeAliasTransport({}),
             )
+
+    def test_rejects_delete_poll_attempts_below_one(self):
+        for attempts in (0, -1):
+            with self.subTest(attempts=attempts):
+                with self.assertRaisesRegex(ValueError, 'delete_poll_attempts'):
+                    _store(delete_poll_attempts=attempts)
+
+    def test_rejects_negative_delete_poll_interval(self):
+        with self.assertRaisesRegex(ValueError, 'delete_poll_interval_seconds'):
+            _store(delete_poll_interval_seconds=-0.1)
 
     def test_alias_name_defaults_to_active_suffix(self):
         store, _client, _search = _store()
@@ -296,6 +344,86 @@ class AzureAISearchVectorStoreDeleteDocumentTest(unittest.TestCase):
         documents = search_clients['company-knowledge-2026-09'].documents
         self.assertNotIn('c1', documents)
         self.assertIn('c2', documents)
+
+    def test_deletes_every_chunk_of_a_document_with_more_than_one_page_of_chunks(self):
+        store, _client, search_clients = _store()
+        store.upsert(
+            [
+                *(_record(f'c{i}', document_id='doc-1') for i in range(2500)),
+                _record('other', document_id='doc-2'),
+            ],
+            version='2026-09',
+        )
+        store.delete_document('doc-1', version='2026-09')
+        search_client = search_clients['company-knowledge-2026-09']
+        self.assertEqual(list(search_client.documents), ['other'])
+        for search_call in search_client.search_calls:
+            self.assertEqual(search_call['order_by'], ['chunk_ordinal'])
+            self.assertNotIn('top', search_call)
+
+    def test_finds_a_chunk_missed_repeatedly_while_deletes_are_not_visible_yet(self):
+        store, _client, search_clients = _store()
+        # Two versions of the content can be stored at once, so ordinals can repeat.
+        store.upsert(
+            [_record('old', chunk_ordinal=0), _record('new', chunk_ordinal=0)], version='2026-09'
+        )
+        search_client = search_clients['company-knowledge-2026-09']
+        search_client.searches_missing_key = {'new': 2}
+        search_client.searches_until_deletes_show = 2
+        store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(search_client.documents, {})
+
+    def test_raises_when_chunks_are_still_searchable_after_the_last_attempt(self):
+        store, _client, search_clients = _store(
+            delete_poll_attempts=3, delete_poll_interval_seconds=0.5
+        )
+        store.upsert([_record('c1')], version='2026-09')
+        search_client = search_clients['company-knowledge-2026-09']
+        search_client.searches_until_deletes_show = 3
+        with mock.patch('dapr.ext.rag.vector_stores.azure_ai_search.time.sleep') as sleep:
+            with self.assertRaises(TransientVectorStoreError):
+                store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(len(search_client.search_calls), 3)
+        self.assertEqual(sleep.call_args_list, [mock.call(0.5), mock.call(0.5)])
+
+    def test_does_not_wait_when_the_document_has_no_chunks(self):
+        store, _client, _search_clients = _store()
+        with mock.patch('dapr.ext.rag.vector_stores.azure_ai_search.time.sleep') as sleep:
+            store.delete_document('doc-1', version='2026-09')
+        sleep.assert_not_called()
+
+    def test_raises_when_the_service_reports_a_failed_delete_and_a_retry_finishes_it(self):
+        store, _client, search_clients = _store()
+        store.upsert(
+            [_record('c1', document_id='doc-1'), _record('c2', document_id='doc-1')],
+            version='2026-09',
+        )
+        search_client = search_clients['company-knowledge-2026-09']
+        search_client.delete_status_by_key = {'c2': 503}
+        with self.assertRaisesRegex(TransientVectorStoreError, r'c2 \(503\)'):
+            store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(list(search_client.documents), ['c2'])
+
+        search_client.delete_status_by_key = {}
+        store.delete_document('doc-1', version='2026-09')
+        self.assertEqual(search_client.documents, {})
+
+    def test_classifies_failed_deletes_by_their_status_codes(self):
+        cases = [
+            ({'c1': 409, 'c2': 422}, TransientVectorStoreError),
+            ({'c1': 429, 'c2': 500}, TransientVectorStoreError),
+            ({'c1': 400}, VectorStoreError),
+            ({'c1': 503, 'c2': 400}, VectorStoreError),
+        ]
+        for status_by_key, expected_error in cases:
+            with self.subTest(status_by_key=status_by_key):
+                store, _client, search_clients = _store()
+                store.upsert([_record('c1'), _record('c2')], version='2026-09')
+                search_client = search_clients['company-knowledge-2026-09']
+                search_client.delete_status_by_key = status_by_key
+                with self.assertRaises(expected_error) as raised:
+                    store.delete_document('doc-1', version='2026-09')
+                self.assertIs(type(raised.exception), expected_error)
 
 
 class AzureAISearchVectorStoreValidateVersionTest(unittest.TestCase):

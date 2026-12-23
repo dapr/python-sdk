@@ -110,6 +110,14 @@ _HNSW_ALGORITHM_NAME = 'rag-hnsw'
 _MANAGEMENT_API_VERSION = '2026-04-01'
 _MANAGEMENT_REQUEST_TIMEOUT_SECONDS = 30.0
 
+# Azure AI Search accepts at most 1000 actions in one indexing request.
+_MAX_DELETE_BATCH_SIZE = 1000
+_MAX_REPORTED_KEYS = 5
+
+# Per-document statuses worth retrying: version conflict, index temporarily
+# unavailable, and throttling. Any 5xx is retryable too.
+_RETRYABLE_INDEXING_STATUSES = frozenset({409, 422, 429})
+
 # Classified by exception *name*, not `isinstance` against the azure-core
 # classes above: when azure-core isn't installed, every name in that
 # try/except aliases to the same `Exception`, which would make an isinstance
@@ -128,6 +136,10 @@ _TRANSIENT_EXCEPTION_NAMES = frozenset(
         'TimeoutException',
     }
 )
+
+
+def _is_retryable_indexing_status(status_code: int) -> bool:
+    return status_code in _RETRYABLE_INDEXING_STATUSES or status_code >= 500
 
 
 def _is_not_found(exc: Exception) -> bool:
@@ -188,6 +200,8 @@ class AzureAISearchVectorStore(VectorIndex):
         max_batch_retries: int = 3,
         alias_poll_attempts: int = 5,
         alias_poll_interval_seconds: float = 1.0,
+        delete_poll_attempts: int = 5,
+        delete_poll_interval_seconds: float = 1.0,
         index_client: Optional[Any] = None,
         search_client_factory: Optional[Callable[[str], Any]] = None,
         alias_transport: Optional[Any] = None,
@@ -221,6 +235,9 @@ class AzureAISearchVectorStore(VectorIndex):
                 the alias mapping after switching it, waiting for the
                 propagation Azure AI Search documents for alias updates.
             alias_poll_interval_seconds: Delay between alias-mapping checks.
+            delete_poll_attempts: How many times `delete_document` searches for
+                a document's chunks before giving up on seeing none left.
+            delete_poll_interval_seconds: Delay between those searches.
             index_client: A pre-built `SearchIndexClient` (index administration)
                 to use instead of constructing one -- bypasses the
                 `azure-search-documents` dependency check, which is how tests
@@ -243,8 +260,20 @@ class AzureAISearchVectorStore(VectorIndex):
                 installed and no `alias_transport` was given; or
                 `azure-identity` is needed to build the default credential
                 and is not installed.
-            ValueError: `index_client` was given without `search_client_factory`.
+            ValueError: `index_client` was given without `search_client_factory`,
+                `delete_poll_attempts` is below 1, or
+                `delete_poll_interval_seconds` is negative.
         """
+        if delete_poll_attempts < 1:
+            raise ValueError(
+                f'delete_poll_attempts must be at least 1, got {delete_poll_attempts}.'
+            )
+        if delete_poll_interval_seconds < 0:
+            raise ValueError(
+                'delete_poll_interval_seconds must not be negative, '
+                f'got {delete_poll_interval_seconds}.'
+            )
+
         self._endpoint = endpoint.rstrip('/')
         self._index_base_name = index_base_name
         self._alias_name = alias_name or f'{index_base_name}-active'
@@ -254,6 +283,8 @@ class AzureAISearchVectorStore(VectorIndex):
         self._max_batch_retries = max_batch_retries
         self._alias_poll_attempts = alias_poll_attempts
         self._alias_poll_interval_seconds = alias_poll_interval_seconds
+        self._delete_poll_attempts = delete_poll_attempts
+        self._delete_poll_interval_seconds = delete_poll_interval_seconds
         self._ensured_indexes: set[str] = set()
         self._search_clients: dict[str, Any] = {}
 
@@ -329,20 +360,36 @@ class AzureAISearchVectorStore(VectorIndex):
         return UpsertResult(upserted_count=upserted_count, version=version)
 
     def delete_document(self, document_id: str, version: str) -> None:
+        """Deletes a document's chunks and waits until a search finds none.
+
+        One search is not proof that every chunk was found: `chunk_ordinal` repeats
+        when chunks from two versions of the content are stored, and ties can move
+        between result pages. Deleted chunks also stay searchable for a short time.
+
+        Raises:
+            TransientVectorStoreError: Chunks were still searchable after
+                `delete_poll_attempts` searches, or a delete failed transiently.
+            VectorStoreError: A search or delete failed non-transiently.
+        """
         index_name = self._index_name_for(version)
         search_client = self._search_client(index_name)
-        try:
-            matches = search_client.search(
-                search_text='*',
-                filter=f"source_document_id eq '{_escape_odata_string(document_id)}'",
-                select=['id'],
-                top=1000,
-            )
-            keys = [match['id'] for match in matches]
-            if keys:
-                search_client.delete_documents(documents=[{'id': key} for key in keys])
-        except Exception as exc:
-            raise self._classify(exc) from exc
+        keys_found: set[str] = set()
+        keys_deleted: set[str] = set()
+        for attempt in range(self._delete_poll_attempts):
+            if attempt > 0:
+                time.sleep(self._delete_poll_interval_seconds)
+            keys_found = self._find_chunk_keys(search_client, document_id)
+            if not keys_found:
+                return
+            keys_pending = keys_found - keys_deleted
+            if keys_pending:
+                self._delete_chunks(search_client, sorted(keys_pending))
+                keys_deleted |= keys_pending
+
+        raise TransientVectorStoreError(
+            f'{len(keys_found)} chunk(s) of {document_id!r} were still searchable in index '
+            f'{index_name!r} after {self._delete_poll_attempts} search(es)'
+        )
 
     def validate_version(self, version: str) -> ValidationResult:
         index_name = self._index_name_for(version)
@@ -631,6 +678,45 @@ class AzureAISearchVectorStore(VectorIndex):
         except Exception as exc:
             raise self._classify(exc) from exc
         self._ensured_indexes.add(index_name)
+
+    def _find_chunk_keys(self, search_client: Any, document_id: str) -> set[str]:
+        """Returns the keys of a document's chunks, reading every result page.
+
+        `top` is left out because it caps the whole result set, not just one page.
+        """
+        try:
+            matches = search_client.search(
+                search_text='*',
+                filter=f"source_document_id eq '{_escape_odata_string(document_id)}'",
+                select=['id'],
+                order_by=['chunk_ordinal'],
+            )
+            return {match['id'] for match in matches}
+        except Exception as exc:
+            raise self._classify(exc) from exc
+
+    def _delete_chunks(self, search_client: Any, keys: list[str]) -> None:
+        """Deletes chunks by key, in batches the service accepts.
+
+        Raises:
+            TransientVectorStoreError: Some deletes failed, all with a retryable status.
+            VectorStoreError: At least one delete failed with a permanent status.
+        """
+        failures: list[tuple[str, int]] = []
+        for batch in _batched(keys, _MAX_DELETE_BATCH_SIZE):
+            try:
+                results = search_client.delete_documents(documents=[{'id': key} for key in batch])
+            except Exception as exc:
+                raise self._classify(exc) from exc
+            failures.extend((r.key, r.status_code) for r in results if not r.succeeded)
+        if not failures:
+            return
+
+        sample = ', '.join(f'{key} ({status})' for key, status in failures[:_MAX_REPORTED_KEYS])
+        message = f'{len(failures)} of {len(keys)} chunk(s) failed to delete, including: {sample}'
+        if all(_is_retryable_indexing_status(status) for _key, status in failures):
+            raise TransientVectorStoreError(message)
+        raise VectorStoreError(message)
 
     def _upload_with_retry(self, search_client: Any, documents: list[dict[str, Any]]) -> int:
         pending = documents
