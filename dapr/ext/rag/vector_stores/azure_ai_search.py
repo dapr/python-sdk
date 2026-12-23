@@ -112,6 +112,11 @@ _MANAGEMENT_REQUEST_TIMEOUT_SECONDS = 30.0
 
 # Azure AI Search accepts at most 1000 actions in one indexing request.
 _MAX_DELETE_BATCH_SIZE = 1000
+_MAX_REPORTED_KEYS = 5
+
+# Per-document statuses worth retrying: version conflict, index temporarily
+# unavailable, and throttling. Any 5xx is retryable too.
+_RETRYABLE_INDEXING_STATUSES = frozenset({409, 422, 429})
 
 # Classified by exception *name*, not `isinstance` against the azure-core
 # classes above: when azure-core isn't installed, every name in that
@@ -131,6 +136,10 @@ _TRANSIENT_EXCEPTION_NAMES = frozenset(
         'TimeoutException',
     }
 )
+
+
+def _is_retryable_indexing_status(status_code: int) -> bool:
+    return status_code in _RETRYABLE_INDEXING_STATUSES or status_code >= 500
 
 
 def _is_not_found(exc: Exception) -> bool:
@@ -334,31 +343,13 @@ class AzureAISearchVectorStore(VectorIndex):
     def delete_document(self, document_id: str, version: str) -> None:
         index_name = self._index_name_for(version)
         search_client = self._search_client(index_name)
-        try:
-            # No `top`: it caps the whole result set, not just one page. The SDK
-            # follows the service's continuation tokens when it is left out.
-            matches = search_client.search(
-                search_text='*',
-                filter=f"source_document_id eq '{_escape_odata_string(document_id)}'",
-                select=['id'],
-                order_by=['chunk_ordinal'],
-            )
-            # Read every page before deleting, since deletes would shift later pages.
-            keys = [match['id'] for match in matches]
-            failed_keys = [
-                result.key
-                for batch in _batched(keys, _MAX_DELETE_BATCH_SIZE)
-                for result in search_client.delete_documents(documents=[{'id': k} for k in batch])
-                if not result.succeeded
-            ]
-        except Exception as exc:
-            raise self._classify(exc) from exc
-        if failed_keys:
-            # The SDK reports per-document failures in its results instead of raising.
-            raise TransientVectorStoreError(
-                f'{len(failed_keys)} of {len(keys)} chunk(s) of {document_id!r} could not be '
-                f'deleted from index {index_name!r}'
-            )
+        attempted_keys: set[str] = set()
+        # `chunk_ordinal` repeats when chunks from two versions of the content are
+        # stored, and ties can move between pages, so one pass may miss a chunk.
+        # Skipping attempted keys ends the loop when search results lag behind deletes.
+        while new_keys := self._find_chunk_keys(search_client, document_id) - attempted_keys:
+            self._delete_chunks(search_client, sorted(new_keys))
+            attempted_keys |= new_keys
 
     def validate_version(self, version: str) -> ValidationResult:
         index_name = self._index_name_for(version)
@@ -647,6 +638,45 @@ class AzureAISearchVectorStore(VectorIndex):
         except Exception as exc:
             raise self._classify(exc) from exc
         self._ensured_indexes.add(index_name)
+
+    def _find_chunk_keys(self, search_client: Any, document_id: str) -> set[str]:
+        """Returns the keys of a document's chunks, reading every result page.
+
+        `top` is left out because it caps the whole result set, not just one page.
+        """
+        try:
+            matches = search_client.search(
+                search_text='*',
+                filter=f"source_document_id eq '{_escape_odata_string(document_id)}'",
+                select=['id'],
+                order_by=['chunk_ordinal'],
+            )
+            return {match['id'] for match in matches}
+        except Exception as exc:
+            raise self._classify(exc) from exc
+
+    def _delete_chunks(self, search_client: Any, keys: list[str]) -> None:
+        """Deletes chunks by key, in batches the service accepts.
+
+        Raises:
+            TransientVectorStoreError: Some deletes failed, all with a retryable status.
+            VectorStoreError: At least one delete failed with a permanent status.
+        """
+        failures: list[tuple[str, int]] = []
+        for batch in _batched(keys, _MAX_DELETE_BATCH_SIZE):
+            try:
+                results = search_client.delete_documents(documents=[{'id': key} for key in batch])
+            except Exception as exc:
+                raise self._classify(exc) from exc
+            failures.extend((r.key, r.status_code) for r in results if not r.succeeded)
+        if not failures:
+            return
+
+        sample = ', '.join(f'{key} ({status})' for key, status in failures[:_MAX_REPORTED_KEYS])
+        message = f'{len(failures)} of {len(keys)} chunk(s) failed to delete, including: {sample}'
+        if all(_is_retryable_indexing_status(status) for _key, status in failures):
+            raise TransientVectorStoreError(message)
+        raise VectorStoreError(message)
 
     def _upload_with_retry(self, search_client: Any, documents: list[dict[str, Any]]) -> int:
         pending = documents
