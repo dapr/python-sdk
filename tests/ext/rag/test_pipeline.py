@@ -950,7 +950,8 @@ class ActivityProcessDocumentTest(unittest.TestCase):
 
     def test_a_larger_batch_size_on_resume_does_not_lose_chunks(self):
         # Batch 0 covers one chunk at size 1 but all four at size 4, so the
-        # recorded index must not be reused.
+        # recorded index must not be reused. The batch size is not part of the
+        # pipeline fingerprint, so only the batch size check can catch this.
         dapr_client, vector_store = _FakeDaprClient(), _FakeVectorStore()
         source = _FakeSource(content_by_id={'doc-1': b'a|b|c|d'})
 
@@ -973,6 +974,7 @@ class ActivityProcessDocumentTest(unittest.TestCase):
 
         outcome = process(batch_size=4)
 
+        self.assertEqual(vector_store.deleted, [])
         self.assertEqual(outcome['embedded_chunk_count'], 4)
         self.assertEqual(vector_store.stored_contents(), ['a', 'b', 'c', 'd'])
 

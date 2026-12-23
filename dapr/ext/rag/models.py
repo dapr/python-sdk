@@ -402,8 +402,9 @@ class PipelineConfig:
     """User-tunable knobs for a `DurableRAGPipeline` run.
 
     All fields are plain primitives (rather than e.g. `timedelta`) so this
-    config can be embedded verbatim in workflow input and hashed as part of
-    the pipeline fingerprint (see `fingerprints.py`).
+    config can be embedded verbatim in workflow input. None of them are part
+    of the pipeline fingerprint (see `fingerprints.py`), since they don't
+    change the chunks a document produces.
     """
 
     max_concurrent_documents: int = 10
