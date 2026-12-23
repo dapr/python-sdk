@@ -370,13 +370,18 @@ class EmbedProgressRecord:
     pipeline_fingerprint: str
     total_batches: int
     completed_batch_indices: list[int] = field(default_factory=list)
+    batch_size: Optional[int] = None
+    """The `embedding_batch_size` the indices refer to. `None` in records written
+    before this field existed, which are treated as not resumable."""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> 'EmbedProgressRecord':
-        payload = dict(data)
+        """Builds a record, ignoring keys written by a newer release."""
+        known_names = {known_field.name for known_field in dataclasses.fields(cls)}
+        payload = {key: value for key, value in data.items() if key in known_names}
         payload['completed_batch_indices'] = list(payload.get('completed_batch_indices', []))
         return cls(**payload)
 
@@ -397,8 +402,9 @@ class PipelineConfig:
     """User-tunable knobs for a `DurableRAGPipeline` run.
 
     All fields are plain primitives (rather than e.g. `timedelta`) so this
-    config can be embedded verbatim in workflow input and hashed as part of
-    the pipeline fingerprint (see `fingerprints.py`).
+    config can be embedded verbatim in workflow input. None of them are part
+    of the pipeline fingerprint (see `fingerprints.py`), since they don't
+    change the chunks a document produces.
     """
 
     max_concurrent_documents: int = 10

@@ -193,7 +193,9 @@ Recovery relies on two independent mechanisms:
    cover: a brand-new workflow instance re-processing the same `version` (e.g. after a prior
    instance reached a terminal FAILED/TERMINATED state). `process_document` checks
    `CompletionRecord` (keyed by `source_content_hash` + `pipeline_fingerprint`) before doing any
-   real work, and checks `EmbedProgressRecord` per embedding batch before re-embedding. A
+   real work, and checks `EmbedProgressRecord` per embedding batch before re-embedding. Progress is
+   reused only for the same content, fingerprint and batch size; if the content or fingerprint
+   changed, the document's completion record and chunks are removed before new ones are written. A
    completion record is written **only after** its vectors are durably upserted -- see
    `pipeline.py::_process_one_document`'s comment on write ordering -- so "crashed after embedding,
    before recording completion" always re-embeds at most one in-flight batch, never silently loses
