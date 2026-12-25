@@ -100,7 +100,7 @@ uv run python -m unittest discover -v ./tests/ext/strands
 
 - **ID validation**: Session IDs and agent IDs are validated via `strands._identifier.validate()` — path separators (`/`, `\`) are rejected.
 - **Manifest pattern**: A manifest key tracks all agent IDs per session, enabling cascade deletion without scanning.
-- **TTL support**: Optional time-to-live via Dapr state metadata (`ttlInSeconds`).
+- **TTL support**: Optional time-to-live via Dapr state metadata (`ttlInSeconds`). Saving a message also restarts the TTL of the session, manifest and agent keys. If the session key expired first, Strands would treat the session as new and overwrite the messages.
 - **Consistency levels**: Maps to Dapr's `Consistency.eventual` / `Consistency.strong` via `StateOptions`.
 - **Client ownership**: The `_owns_client` flag tracks whether `DaprSessionManager` created its own client (via `from_address`) or received one externally. Only owned clients are closed by `close()`.
 - **Timestamp preservation**: `update_agent` and `update_message` read the existing record first to preserve the original `created_at` timestamp.
