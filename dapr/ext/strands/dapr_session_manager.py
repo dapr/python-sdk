@@ -15,6 +15,7 @@ import json
 import logging
 from typing import Any, Dict, List, Literal, Optional, cast
 
+from grpc import StatusCode
 from strands import _identifier
 from strands.session.repository_session_manager import RepositorySessionManager
 from strands.session.session_repository import SessionRepository
@@ -22,6 +23,7 @@ from strands.types.exceptions import SessionException
 from strands.types.session import Session, SessionAgent, SessionMessage
 
 from dapr.clients import DaprClient
+from dapr.clients.exceptions import DaprGrpcError
 from dapr.clients.grpc._state import Consistency, StateOptions
 
 logger = logging.getLogger(__name__)
@@ -59,7 +61,8 @@ class DaprSessionManager(RepositorySessionManager, SessionRepository):
                 ID is not allowed to contain path separators (e.g., a/b).
             state_store_name: Name of the Dapr state store component.
             dapr_client: DaprClient instance for state operations.
-            ttl: Optional time-to-live in seconds for state items.
+            ttl: Optional time-to-live in seconds for state items. It restarts with every message, so a
+                session expires once no message has been saved for this long.
             consistency: Consistency level for state operations ("eventual" or "strong").
         """
         self._state_store_name = state_store_name
@@ -231,6 +234,60 @@ class DaprSessionManager(RepositorySessionManager, SessionRepository):
             )
         except Exception as e:
             raise SessionException(f'Failed to write state key {key}: {e}') from e
+
+    def _renew_ttl(self, session_id: str, agent_id: str) -> None:
+        """Restart the TTL of the records that a message list depends on.
+
+        Strands starts a new, empty conversation if the session or agent record is missing, so these
+        records must not expire before the messages.
+
+        Args:
+            session_id: ID of the session.
+            agent_id: ID of the agent.
+
+        Raises:
+            SessionException: If a read or write fails.
+        """
+        if self._ttl is None:
+            return
+
+        self._renew_state(self._get_session_key(session_id))
+        self._renew_state(self._get_manifest_key(session_id))
+        self._renew_state(self._get_agent_key(session_id, agent_id))
+
+    def _renew_state(self, key: str) -> None:
+        """Write a state item back unchanged to restart its TTL. Missing items are left alone.
+
+        Args:
+            key: State store key.
+
+        Raises:
+            SessionException: If the read or write fails.
+        """
+        try:
+            response = self._dapr_client.get_state(
+                store_name=self._state_store_name,
+                key=key,
+                state_metadata=self._get_read_metadata(),
+            )
+            if not response.data:
+                return
+
+            self._dapr_client.save_state(
+                store_name=self._state_store_name,
+                key=key,
+                value=response.data,
+                etag=response.etag or None,
+                state_metadata=self._get_write_metadata(),
+                options=self._get_state_options(),
+            )
+        except DaprGrpcError as e:
+            # The item changed after it was read. That write restarted its TTL as well.
+            if e.code() == StatusCode.ABORTED:
+                return
+            raise SessionException(f'Failed to renew TTL of state key {key}: {e}') from e
+        except Exception as e:
+            raise SessionException(f'Failed to renew TTL of state key {key}: {e}') from e
 
     def _delete_state(self, key: str) -> None:
         """Delete state from Dapr.
@@ -419,6 +476,7 @@ class DaprSessionManager(RepositorySessionManager, SessionRepository):
 
         # Write back
         self._write_state(messages_key, {'messages': messages_list})
+        self._renew_ttl(session_id, agent_id)
 
     def read_message(
         self, session_id: str, agent_id: str, message_id: int
@@ -505,6 +563,7 @@ class DaprSessionManager(RepositorySessionManager, SessionRepository):
 
         # Write back
         self._write_state(messages_key, {'messages': messages_list})
+        self._renew_ttl(session_id, agent_id)
 
     def list_messages(
         self,
