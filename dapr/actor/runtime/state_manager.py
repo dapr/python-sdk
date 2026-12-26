@@ -279,9 +279,11 @@ class ActorStateManager(Generic[T]):
 
         state_changes = []
         states_to_remove = []
+        saving: List[Tuple[StateMetadata, StateChangeKind]] = []
         for state_name, state_metadata in state_change_tracker.items():
             if state_metadata.change_kind == StateChangeKind.none:
                 continue
+            saving.append((state_metadata, state_metadata.change_kind))
             state_changes.append(
                 ActorStateChange(
                     state_name,
@@ -295,9 +297,17 @@ class ActorStateManager(Generic[T]):
             # Mark the states as unmodified so that tracking for next invocation is done correctly.
             state_metadata.change_kind = StateChangeKind.none
         if len(state_changes) > 0:
-            await self._actor.runtime_ctx.state_provider.save_state(
-                self._type_name, self._actor.id.id, state_changes
-            )
+            try:
+                await self._actor.runtime_ctx.state_provider.save_state(
+                    self._type_name, self._actor.id.id, state_changes
+                )
+            except BaseException:
+                # Mark the changes as pending again. Otherwise a retry has nothing to send
+                # and reports success. States changed meanwhile already are.
+                for state_metadata, change_kind in saving:
+                    if state_metadata.change_kind == StateChangeKind.none:
+                        state_metadata.change_kind = change_kind
+                raise
         for state_name in states_to_remove:
             state_change_tracker.pop(state_name, None)
         if state_change_tracker is not self._default_state_change_tracker:

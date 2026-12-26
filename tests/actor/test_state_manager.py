@@ -914,6 +914,52 @@ class ActorStateManagerTests(unittest.TestCase):
         self._fake_client.save_state_transactionally = mock_save_state
         _run(state_manager.save_state())
 
+    @mock.patch(
+        'tests.actor.fake_client.FakeDaprActorClient.get_state',
+        new=_async_mock(return_value=base64.b64encode(b'"stored"')),
+    )
+    @mock.patch(
+        'tests.actor.fake_client.FakeDaprActorClient.save_state_transactionally', new=_async_mock()
+    )
+    def test_failed_save_state_can_be_retried(self):
+        state_manager = ActorStateManager(self._fake_actor)
+        _run(state_manager.set_state('state1', 'value1'))
+        _run(state_manager.remove_state('state2'))
+        save = self._fake_client.save_state_transactionally.mock
+        save.reset_mock()
+        save.side_effect = ConnectionError('sidecar is down')
+
+        with self.assertRaises(ConnectionError):
+            _run(state_manager.save_state())
+        self.assertEqual((False, None), _run(state_manager.try_get_state('state2')))
+
+        save.side_effect = None
+        _run(state_manager.save_state())
+        self.assertEqual(2, save.call_count)
+        self.assertEqual(
+            [('upsert', 'state1'), ('delete', 'state2')], _operations(save.call_args.args[2])
+        )
+
+        _run(state_manager.save_state())
+        self.assertEqual(2, save.call_count)
+
+    def test_failed_save_state_keeps_a_change_made_while_saving(self):
+        state_manager = ActorStateManager(self._fake_actor)
+        saved = []
+
+        async def save_state(actor_type, actor_id, data):
+            saved.append(json.loads(data)[0]['request']['value'])
+            if len(saved) == 1:
+                await state_manager.set_state('state1', 'newer')
+                raise ConnectionError('sidecar is down')
+
+        with mock.patch.object(self._fake_client, 'save_state_transactionally', save_state):
+            _run(state_manager.set_state('state1', 'older'))
+            with self.assertRaises(ConnectionError):
+                _run(state_manager.save_state())
+            _run(state_manager.save_state())
+        self.assertEqual(['older', 'newer'], saved)
+
 
 if __name__ == '__main__':
     unittest.main()
