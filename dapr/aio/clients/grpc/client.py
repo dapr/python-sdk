@@ -61,7 +61,7 @@ from dapr.aio.clients.grpc._response import (
     EncryptResponse,
 )
 from dapr.aio.clients.grpc.subscription import Subscription
-from dapr.clients.exceptions import DaprGrpcError, DaprInternalError
+from dapr.clients.exceptions import DaprGrpcError
 from dapr.clients.grpc import conversation
 from dapr.clients.grpc._binarystore import (
     DEFAULT_CHUNK_SIZE,
@@ -906,8 +906,8 @@ class DaprGrpcClientAsync:
                 self._stub.SaveState, req, metadata=metadata
             )
             return DaprResponse(headers=await call.initial_metadata())
-        except AioRpcError as e:
-            raise DaprInternalError(e.details()) from e
+        except AioRpcError as err:
+            raise DaprGrpcError(err) from err
 
     async def save_bulk_state(
         self, store_name: str, states: List[StateItem], metadata: Optional[MetadataTuple] = None
