@@ -755,6 +755,18 @@ class DaprGrpcClientAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.data, to_bytes(value))
         self.assertEqual(resp.etag, '')
 
+    async def test_save_state_error_raises_dapr_grpc_error(self):
+        dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
+
+        self._fake_dapr_server.raise_exception_on_next_call(
+            status_pb2.Status(code=code_pb2.ABORTED, message='etag mismatch')
+        )
+        with self.assertRaises(DaprGrpcError) as context:
+            await dapr.save_state(store_name='statestore', key='key', value='value')
+
+        self.assertEqual(StatusCode.ABORTED, context.exception.code())
+        await dapr.close()
+
     async def test_transaction_then_get_states(self):
         dapr = DaprGrpcClientAsync(f'{self.scheme}localhost:{self.grpc_port}')
 
