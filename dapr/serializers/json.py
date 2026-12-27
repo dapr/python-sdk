@@ -110,5 +110,8 @@ class DaprJSONDecoder(json.JSONDecoder):
 
         duration = DAPR_DURATION_PARSER.match(s)
         if duration is not None and duration.lastindex is not None:
-            return (convert_from_dapr_duration(s), end)
+            try:
+                return (convert_from_dapr_duration(s), end)
+            except (ValueError, OverflowError):
+                return (s, end)
         return (s, end)

@@ -85,6 +85,15 @@ class DefaultJSONSerializerTests(unittest.TestCase):
         self.assertEqual(obj['note'], '2024-01-01 meeting notes')
         self.assertEqual(obj['file'], '2024/01/01_backup.tar')
 
+    def test_deserialize_duration_overflow_and_trailing_newline(self):
+        serializer = DefaultJSONSerializer()
+        payload = b'{"huge":"999999999999h","newline":"1h\\n","valid":"1h30m"}'
+
+        obj = serializer.deserialize(payload)
+        self.assertEqual(obj['huge'], '999999999999h')
+        self.assertEqual(obj['newline'], '1h\n')
+        self.assertEqual(obj['valid'], datetime.timedelta(hours=1, minutes=30))
+
 
 if __name__ == '__main__':
     unittest.main()
