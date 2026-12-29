@@ -114,6 +114,26 @@ class SubscriptionMessageTests(unittest.TestCase):
         self.assertEqual(b'{"a": 1}', subscription_message.raw_data())
         self.assertEqual({'a': 1}, subscription_message.data())
 
+    def test_subscription_message_parses_data_for_equivalent_content_types(self):
+        cases = [
+            ('application/json; charset=utf-8', b'{"a": 1}', {'a': 1}),
+            ('application/json;charset=UTF-8', b'{"a": 1}', {'a': 1}),
+            ('application/json ; charset=utf-8', b'{"a": 1}', {'a': 1}),
+            ('Application/JSON', b'{"a": 1}', {'a': 1}),
+            ('application/vnd.api+json; charset=utf-8', b'{"a": 1}', {'a': 1}),
+            ('text/plain; charset=utf-8', 'héllo'.encode('utf-8'), 'héllo'),
+            ('Text/Plain', b'hello', 'hello'),
+        ]
+        for content_type, raw_data, expected_data in cases:
+            with self.subTest(content_type=content_type):
+                msg = TopicEventRequest(data=raw_data, data_content_type=content_type)
+
+                subscription_message = SubscriptionMessage(msg=msg)
+
+                self.assertEqual(expected_data, subscription_message.data())
+                self.assertEqual(raw_data, subscription_message.raw_data())
+                self.assertEqual(content_type, subscription_message.data_content_type())
+
     def test_subscription_message_init_unknown_content_type(self):
         msg = TopicEventRequest(
             id='id',

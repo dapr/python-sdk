@@ -73,22 +73,22 @@ class SubscriptionMessage:
         return self._metadata
 
     def _parse_data_content(self):
+        # Parameters such as '; charset=utf-8' and letter case do not change the media type.
+        media_type = self._data_content_type.partition(';')[0].strip().lower()
         try:
-            if self._data_content_type == 'application/json':
+            if media_type == 'application/json':
                 try:
                     self._data = json.loads(self._raw_data)
                 except json.JSONDecodeError:
                     print(f'Error parsing json message data from topic {self._topic}')
                     pass  # If JSON parsing fails, keep `data` as None
-            elif self._data_content_type == 'text/plain':
+            elif media_type == 'text/plain':
                 # Assume UTF-8 encoding
                 try:
                     self._data = self._raw_data.decode('utf-8')
                 except UnicodeDecodeError:
                     print(f'Error decoding message data from topic {self._topic} as UTF-8')
-            elif self._data_content_type.startswith(
-                'application/'
-            ) and self._data_content_type.endswith('+json'):
+            elif media_type.startswith('application/') and media_type.endswith('+json'):
                 # Handle custom JSON-based media types (e.g., application/vnd.api+json)
                 try:
                     self._data = json.loads(self._raw_data)
