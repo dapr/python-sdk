@@ -1,4 +1,5 @@
 import json
+from email.message import Message
 from typing import Mapping, Optional, Union
 
 from google.protobuf.json_format import MessageToDict
@@ -83,11 +84,14 @@ class SubscriptionMessage:
                     print(f'Error parsing json message data from topic {self._topic}')
                     pass  # If JSON parsing fails, keep `data` as None
             elif media_type == 'text/plain':
-                # Assume UTF-8 encoding
+                # Use the declared charset, or UTF-8 if there is none
+                header = Message()
+                header['Content-Type'] = self._data_content_type
+                charset = header.get_content_charset('utf-8')
                 try:
-                    self._data = self._raw_data.decode('utf-8')
-                except UnicodeDecodeError:
-                    print(f'Error decoding message data from topic {self._topic} as UTF-8')
+                    self._data = self._raw_data.decode(charset)
+                except (UnicodeDecodeError, LookupError):
+                    print(f'Error decoding message data from topic {self._topic} as {charset}')
             elif media_type.startswith('application/') and media_type.endswith('+json'):
                 # Handle custom JSON-based media types (e.g., application/vnd.api+json)
                 try:

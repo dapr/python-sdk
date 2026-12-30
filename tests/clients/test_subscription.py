@@ -123,6 +123,8 @@ class SubscriptionMessageTests(unittest.TestCase):
             ('application/vnd.api+json; charset=utf-8', b'{"a": 1}', {'a': 1}),
             ('text/plain; charset=utf-8', 'héllo'.encode('utf-8'), 'héllo'),
             ('Text/Plain', b'hello', 'hello'),
+            ('text/plain; charset=iso-8859-1', b'caf\xe9', 'café'),
+            ('text/plain; format=flowed; Charset="ISO-8859-1"', b'caf\xe9', 'café'),
         ]
         for content_type, raw_data, expected_data in cases:
             with self.subTest(content_type=content_type):
@@ -133,6 +135,16 @@ class SubscriptionMessageTests(unittest.TestCase):
                 self.assertEqual(expected_data, subscription_message.data())
                 self.assertEqual(raw_data, subscription_message.raw_data())
                 self.assertEqual(content_type, subscription_message.data_content_type())
+
+    def test_subscription_message_text_that_cannot_be_decoded_is_none(self):
+        for content_type in ('text/plain', 'text/plain; charset=no-such-charset'):
+            with self.subTest(content_type=content_type):
+                msg = TopicEventRequest(data=b'caf\xe9', data_content_type=content_type)
+
+                subscription_message = SubscriptionMessage(msg=msg)
+
+                self.assertIsNone(subscription_message.data())
+                self.assertEqual(b'caf\xe9', subscription_message.raw_data())
 
     def test_subscription_message_init_unknown_content_type(self):
         msg = TopicEventRequest(
