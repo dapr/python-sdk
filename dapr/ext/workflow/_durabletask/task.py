@@ -709,7 +709,19 @@ class ActivityContext:
 
         The task execution ID is a UUID that is stable across retry attempts
         of the same activity call. It can be used for idempotency and
-        deduplication when an activity may be retried.
+        deduplication when an activity may run more than once.
+
+        When the sidecar fails to save the workflow after the call, it runs
+        that step again, usually with the same ID. A new ID is therefore no
+        proof that the activity has not run before. The ID can change when:
+
+        - The activity is called with ``app_id``.
+        - A timer started the step, and the workflow handles something else,
+          for example an external event, before the timer fires again.
+        - The activity gets another input, for example because the input holds
+          ``current_utc_datetime`` or a ``new_guid()`` value of that step.
+        - The step is the first one after ``continue_as_new``, with Dapr 1.19
+          or older.
 
         Returns
         -------
