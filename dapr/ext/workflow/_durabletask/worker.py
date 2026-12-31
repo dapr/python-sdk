@@ -249,6 +249,7 @@ _MAX_RECONNECT_BACKOFF_MS = 15_000
 # How long stop() keeps the channel open for results that are still being sent or that become
 # ready while it stops, before it closes the channel.
 _STOP_DRAIN_TIMEOUT = 5.0
+_TASK_EXECUTION_ID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_OID, 'dapr.durabletask.task-execution-id')
 
 
 class _HistoryResolutionError(Exception):
@@ -1530,6 +1531,8 @@ class _RuntimeOrchestrationContext(
         self._current_utc_datetime = datetime(1000, 1, 1)
         self._instance_id = instance_id
         self._app_id = None
+        self._execution_id = ''
+        self._last_saved_event_time = ''
         self._completion_status: Optional[pb.OrchestrationStatus] = None
         self._received_events: dict[str, list[Any]] = {}
         self._pending_events: dict[str, list[task.CompletableTask]] = {}
@@ -1788,6 +1791,8 @@ class _RuntimeOrchestrationContext(
         propagation: Optional[PropagationScope] = None,
     ) -> task.Task[TOutput]:
         id = self.next_sequence_number()
+        # Call new_guid() also when its value is not used, because each call changes the values
+        # that the workflow gets from later calls, and a workflow in flight replays against those.
         task_execution_id = str(self.new_guid())
 
         self.call_activity_function_helper(
@@ -1864,6 +1869,18 @@ class _RuntimeOrchestrationContext(
                 if isinstance(activity_function, str)
                 else task.get_name(activity_function)
             )
+            # A call to another app keeps the value of new_guid(). daprd drops the result of such a
+            # call when the call is not saved within 30 seconds, and only a repeat with another ID
+            # then starts the activity again.
+            if fn_task is None and self._execution_id and app_id is None:
+                task_execution_id = _derive_task_execution_id(
+                    self._instance_id,
+                    self._execution_id,
+                    self._last_saved_event_time,
+                    str(id),
+                    name,
+                    encoded_input or '',
+                )
             action = ph.new_schedule_task_action(
                 id,
                 name,
@@ -2058,6 +2075,8 @@ class _OrchestrationExecutor:
 
         ctx = _RuntimeOrchestrationContext(instance_id)
         ctx.set_propagated_history(propagated_history)
+        if old_events:
+            ctx._last_saved_event_time = str(old_events[-1].timestamp.ToNanoseconds())
         try:
             # Rebuild local state by replaying old history into the orchestrator function
             self._logger.debug(
@@ -2148,6 +2167,7 @@ class _OrchestrationExecutor:
                     for patch in event.workflowStarted.version.patches:
                         ctx._history_patches[patch] = True
             elif event.HasField('executionStarted'):
+                ctx._execution_id = event.executionStarted.workflowInstance.executionId.value
                 if event.router.targetAppID:
                     ctx._app_id = event.router.targetAppID
                 else:
@@ -2290,6 +2310,10 @@ class _OrchestrationExecutor:
                     return
 
                 if isinstance(activity_task, task.RetryableTask):
+                    # Later attempts keep the ID of this one. A replay can give the call another ID,
+                    # because the saved history has grown since.
+                    if event.taskFailed.taskExecutionId:
+                        activity_task._task_execution_id = event.taskFailed.taskExecutionId
                     if activity_task._retry_policy is not None:
                         # Check for non-retryable errors by type name
                         if task.is_error_non_retryable(
@@ -2566,6 +2590,22 @@ class _ActivityExecutor:
         )
         activity_output = await resolved_fn(ctx, activity_input)
         return self._encode_output(orchestration_id, name, task_id, activity_output)
+
+
+def _derive_task_execution_id(*fields: str) -> str:
+    """Returns the same ID when a turn that could not be saved runs again with the same events
+    before any other turn is saved.
+
+    The saved history does not change until a turn is saved, so the time of its last event
+    can be one of the fields, but the time of the turn cannot.
+
+    The time of the last event tells two reruns into one instance ID apart, because daprd up
+    to 1.19 gives both the execution ID of the source workflow. The input has to be a field
+    too: daprd runs only one of two calls with the same ID, and the workflow goes on as if it
+    had run the second.
+    """
+    seed = '/'.join(f'{len(field)}:{field}' for field in fields)
+    return str(uuid.uuid5(_TASK_EXECUTION_ID_NAMESPACE, seed))
 
 
 def _get_non_determinism_error(task_id: int, action_name: str) -> task.NonDeterminismError:
