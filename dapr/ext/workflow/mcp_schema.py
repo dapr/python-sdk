@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Type, Union, get_args, get_origin
+from typing import Any, Dict, List, Literal, Optional, Type, Union, get_args, get_origin
 
 from pydantic import BaseModel, Field, create_model
 
@@ -32,6 +32,35 @@ TYPE_MAPPING = {
     'array': list,
     'null': type(None),
 }
+
+
+def _resolve_ref(props: Dict[str, Any], root: Dict[str, Any], seen: tuple = ()) -> Dict[str, Any]:
+    """Replace a local ``$ref`` (such as ``#/$defs/Address``) with the schema it points to.
+
+    Servers that build tool schemas from Pydantic models, FastMCP among them, put nested
+    models and enums in ``$defs`` and point to them with ``$ref``. Keys written next to the
+    ``$ref``, such as ``description`` or ``default``, win over the target's.
+    """
+    ref = props.get('$ref')
+    if not isinstance(ref, str) or not ref.startswith('#/') or ref in seen:
+        return props
+    target: Any = root
+    for part in ref[2:].split('/'):
+        if not isinstance(target, dict) or part not in target:
+            return props
+        target = target[part]
+    if not isinstance(target, dict):
+        return props
+    merged = {**target, **{k: v for k, v in props.items() if k != '$ref'}}
+    return _resolve_ref(merged, root, seen + (ref,))
+
+
+def _scalar_type(props: Dict[str, Any], json_type: str) -> Any:
+    """The Python type for a non-array field: a Literal of its ``enum`` values, if it has them."""
+    values = props.get('enum')
+    if isinstance(values, list) and values:
+        return Literal[tuple(values)]
+    return TYPE_MAPPING.get(json_type, str)
 
 
 def create_pydantic_model_from_schema(schema: Dict[str, Any], model_name: str) -> Type[BaseModel]:
@@ -72,9 +101,13 @@ def create_pydantic_model_from_schema(schema: Dict[str, Any], model_name: str) -
         fields: Dict[str, Any] = {}
 
         for field_name, field_props in properties.items():
+            field_props = _resolve_ref(field_props, schema)
             # Handle anyOf/oneOf for nullable/union fields.
             if 'anyOf' in field_props or 'oneOf' in field_props:
-                variants = field_props.get('anyOf') or field_props.get('oneOf')
+                variants = [
+                    _resolve_ref(v, schema)
+                    for v in field_props.get('anyOf') or field_props.get('oneOf')
+                ]
                 types = [v.get('type', 'string') for v in variants]
                 has_null = 'null' in types
                 non_null_variants = [v for v in variants if v.get('type') != 'null']
@@ -87,14 +120,14 @@ def create_pydantic_model_from_schema(schema: Dict[str, Any], model_name: str) -
                         non_null = [t for t in v_type if t != 'null']
                         v_type = non_null[0] if non_null else 'string'
                     if v_type == 'array' and 'items' in v:
-                        item_type = v['items'].get('type', 'string')
+                        item_type = _resolve_ref(v['items'], schema).get('type', 'string')
                         if isinstance(item_type, list):
                             item_type = next((t for t in item_type if t != 'null'), 'string')
                         variant_types.append(List[TYPE_MAPPING.get(item_type, str)])
                     elif v_type == 'object':
                         variant_types.append(dict)
                     else:
-                        variant_types.append(TYPE_MAPPING.get(v_type, str))
+                        variant_types.append(_scalar_type(v, v_type))
                 if not variant_types:
                     field_type = str
                 elif len(variant_types) == 1:
@@ -109,9 +142,9 @@ def create_pydantic_model_from_schema(schema: Dict[str, Any], model_name: str) -
                 if isinstance(json_type, list):
                     non_null = [t for t in json_type if t != 'null']
                     json_type = non_null[0] if non_null else 'string'
-                field_type = TYPE_MAPPING.get(json_type, str)
+                field_type = _scalar_type(field_props, json_type)
                 if json_type == 'array' and 'items' in field_props:
-                    item_type = field_props['items'].get('type', 'string')
+                    item_type = _resolve_ref(field_props['items'], schema).get('type', 'string')
                     if isinstance(item_type, list):
                         item_type = next((t for t in item_type if t != 'null'), 'string')
                     field_type = List[TYPE_MAPPING.get(item_type, str)]
