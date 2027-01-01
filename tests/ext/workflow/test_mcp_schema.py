@@ -15,7 +15,7 @@ limitations under the License.
 
 import unittest
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from dapr.ext.workflow.mcp_schema import create_pydantic_model_from_schema
 
@@ -236,6 +236,67 @@ class TestEmptyAndEdgeCases(unittest.TestCase):
         }
         Model = create_pydantic_model_from_schema(schema, 'MyToolArgs')
         self.assertEqual(Model.__name__, 'MyToolArgs')
+
+
+class TestRefs(unittest.TestCase):
+    """Schemas that point to $defs, as FastMCP writes them for Pydantic model and Enum parameters."""
+
+    ADDRESS = {
+        'type': 'object',
+        'properties': {'city': {'type': 'string'}, 'zip': {'type': 'string'}},
+        'required': ['city', 'zip'],
+    }
+
+    def test_ref_to_object(self):
+        schema = {
+            '$defs': {'Address': self.ADDRESS},
+            'type': 'object',
+            'properties': {'to': {'$ref': '#/$defs/Address'}},
+            'required': ['to'],
+        }
+        Model = create_pydantic_model_from_schema(schema, 'ShipArgs')
+        instance = Model(to={'city': 'Pune', 'zip': '411001'})
+        self.assertEqual(instance.to, {'city': 'Pune', 'zip': '411001'})
+        self.assertEqual(Model.model_json_schema()['properties']['to']['type'], 'object')
+
+    def test_ref_to_enum(self):
+        schema = {
+            '$defs': {'Unit': {'type': 'string', 'enum': ['celsius', 'fahrenheit']}},
+            'type': 'object',
+            'properties': {'unit': {'$ref': '#/$defs/Unit', 'default': 'celsius'}},
+        }
+        Model = create_pydantic_model_from_schema(schema, 'WeatherArgs')
+        self.assertEqual(Model(unit='fahrenheit').unit, 'fahrenheit')
+        with self.assertRaises(ValidationError):
+            Model(unit='kelvin')
+        unit = Model.model_json_schema()['properties']['unit']['anyOf'][0]
+        self.assertEqual(unit['enum'], ['celsius', 'fahrenheit'])
+
+    def test_nullable_ref(self):
+        schema = {
+            '$defs': {'Address': self.ADDRESS},
+            'type': 'object',
+            'properties': {'to': {'anyOf': [{'$ref': '#/$defs/Address'}, {'type': 'null'}]}},
+        }
+        Model = create_pydantic_model_from_schema(schema, 'MaybeShipArgs')
+        self.assertEqual(Model(to={'city': 'Pune', 'zip': '411001'}).to['city'], 'Pune')
+        self.assertIsNone(Model(to=None).to)
+
+    def test_array_of_refs(self):
+        schema = {
+            '$defs': {'Address': self.ADDRESS},
+            'type': 'object',
+            'properties': {'stops': {'type': 'array', 'items': {'$ref': '#/$defs/Address'}}},
+            'required': ['stops'],
+        }
+        Model = create_pydantic_model_from_schema(schema, 'RouteArgs')
+        stops = [{'city': 'Pune', 'zip': '411001'}]
+        self.assertEqual(Model(stops=stops).stops, stops)
+
+    def test_unknown_ref_is_left_as_before(self):
+        schema = {'type': 'object', 'properties': {'x': {'$ref': '#/$defs/Missing'}}}
+        Model = create_pydantic_model_from_schema(schema, 'MissingRefArgs')
+        self.assertEqual(Model(x='a').x, 'a')
 
 
 if __name__ == '__main__':
